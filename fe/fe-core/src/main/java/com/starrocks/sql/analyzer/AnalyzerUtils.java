@@ -142,6 +142,7 @@ import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
@@ -150,6 +151,7 @@ import com.starrocks.type.StructField;
 import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.logging.log4j.LogManager;
@@ -347,21 +349,31 @@ public class AnalyzerUtils {
     }
 
     public static boolean containsPresignedFunction(ParseNode node) {
-        PresignedFunctionFinder finder = new PresignedFunctionFinder();
+        return containsFunction(node, AnalyzerUtils::isPresignedBuiltin);
+    }
+
+    /** Whether {@code node} calls a function that {@code matcher} accepts, also inside the SQL UDFs it calls. */
+    public static boolean containsFunction(ParseNode node, Predicate<Function> matcher) {
+        FunctionFinder finder = new FunctionFinder(matcher);
         finder.visit(node);
         return finder.found;
     }
 
-    private static class PresignedFunctionFinder extends AstTraverser<Void, Void> {
+    private static class FunctionFinder extends AstTraverser<Void, Void> {
+        private final Predicate<Function> matcher;
         private boolean found;
+
+        FunctionFinder(Predicate<Function> matcher) {
+            this.matcher = matcher;
+        }
 
         @Override
         public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
-            if (isPresignedBuiltin(expr.getFn())) {
+            if (matcher.apply(expr.getFn())) {
                 found = true;
             }
-            // SQL UDF bodies are not expression children; inspect them too so cached plans cannot skip
-            // storage volume authorization or retain stale credentials for nested presign calls.
+            // SQL UDF bodies are not expression children; inspect them too so, for example, cached plans cannot
+            // skip storage volume authorization or retain stale credentials for nested presign calls.
             if (expr.getFn() instanceof SqlFunction sqlFunction
                     && sqlFunction.getAnalyzeExpr() != null) {
                 visit(sqlFunction.getAnalyzeExpr(), context);
@@ -396,6 +408,10 @@ public class AnalyzerUtils {
             return null;
         }
         String displayName = fn.functionName().toUpperCase(Locale.ROOT);
+        if (context.isSyncMvDefinitionContext()) {
+            throw new SemanticException(String.format("Presigned function %s is not allowed in a synchronous " +
+                    "materialized view definition", displayName), node.getPos());
+        }
 
         // The lookup accepts anything that can be cast implicitly; these functions are stricter about it.
         Type targetType = argTypes[1];
@@ -646,6 +662,11 @@ public class AnalyzerUtils {
 
         @Override
         public Void visitCTE(CTERelation node, Void context) {
+            if (node.isRecursive() && !node.isAnchor()) {
+                // The recursive member reads the CTE through a non-anchor CTERelation that points back at the same
+                // query statement; expanding it again never ends
+                return null;
+            }
             return visit(node.getCteQueryStatement());
         }
 
@@ -962,6 +983,28 @@ public class AnalyzerUtils {
             }
         }
 
+        /**
+         * In {@code WITH w AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here, in a scope of their own: their tables are read whether or not the query uses
+         * them, and a name the query reads that they define is a CTE, not a table.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            if (!node.hasWithClause()) {
+                return super.visitSubqueryRelation(node, context);
+            }
+            cteNameScopes.push(new HashSet<>());
+            recursiveCteScopes.push(node.isHasRecursiveCTE());
+            try {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                return super.visitSubqueryRelation(node, context);
+            } finally {
+                recursiveCteScopes.pop();
+                cteNameScopes.pop();
+            }
+        }
+
         // ------------------------------------------- DML Statement -------------------------------------------------------
 
         @Override
@@ -1128,6 +1171,19 @@ public class AnalyzerUtils {
         }
     }
 
+    /** Describes the first TABLET or REPLICA clause on a table in an analyzed query or in the views it reads. */
+    public static Optional<String> findTabletClause(StatementBase statementBase) {
+        for (TableRelation tableRelation : collectTableRelations(statementBase)) {
+            if (CollectionUtils.isNotEmpty(tableRelation.getTabletIds())) {
+                return Optional.of("TABLET clause on table " + tableRelation.getName());
+            }
+            if (CollectionUtils.isNotEmpty(tableRelation.getReplicaIds())) {
+                return Optional.of("REPLICA clause on table " + tableRelation.getName());
+            }
+        }
+        return Optional.empty();
+    }
+
     public static List<ViewRelation> collectViewRelations(StatementBase statementBase) {
         List<ViewRelation> viewRelations = Lists.newArrayList();
         new AnalyzerUtils.ViewRelationsCollector(viewRelations).visit(statementBase);
@@ -1215,10 +1271,10 @@ public class AnalyzerUtils {
      * <p>A CTE is in scope only after its own definition: in {@code WITH t0 AS (SELECT * FROM t0)} the inner
      * {@code t0} is the table. In a WITH RECURSIVE clause a CTE defined by a union is in scope after its anchor, the
      * first operand, and before its recursive members, the other operands, as
-     * {@code QueryAnalyzer#tryProcessRecursiveCte} has it: a self-reference there is the CTE, not a table. That
-     * analysis takes the operands alone: the union's own with clause is not in scope for them. When it finds no
-     * self-reference, the analyzer analyzes the whole definition again as a CTE that is not recursive, with the
-     * union's own with clause.
+     * {@code QueryAnalyzer#tryProcessRecursiveCte} has it: a self-reference there is the CTE, not a table. The
+     * union's own with clause is in scope for all the operands, and comes before the recursive CTE's name, so a
+     * same-named CTE defined there shadows it. When it finds no self-reference, the analyzer analyzes the whole
+     * definition again as a CTE that is not recursive, under the same scoping.
      *
      * <p>For the walks that run before analysis, which must agree with the analyzer on what is a table. The
      * parser does not mark a CTE recursive, so {@code AstTraverser#visitCTE} does not leave the recursive members
@@ -1913,6 +1969,10 @@ public class AnalyzerUtils {
                     PrimitiveType.DECIMAL32 == srcType.getPrimitiveType()) {
                 newType = TypeFactory.createDecimalV3Type(srcType.getPrimitiveType(),
                         srcType.getPrecision(), srcType.getDecimalDigits());
+            } else if (srcType instanceof GeoType) {
+                // A native GEO type carries its semantic descriptor (CRS, edges). Rebuilding it from the
+                // primitive type would drop the descriptor, so keep it as it is.
+                newType = srcType;
             } else {
                 newType = TypeFactory.createType(srcType.getPrimitiveType());
             }
@@ -2399,6 +2459,28 @@ public class AnalyzerUtils {
         return Arrays.stream(types).map(type -> replaceNullType2Boolean(type)).toArray(Type[]::new);
     }
 
+    /**
+     * Returns true if the type is NULL or contains NULL inside an ARRAY/MAP/STRUCT. Such a type was inferred
+     * from the context rather than declared, and NULL has no SQL spelling.
+     */
+    public static boolean containsNullType(Type type) {
+        if (type.isNull()) {
+            return true;
+        } else if (type.isArrayType()) {
+            return containsNullType(((ArrayType) type).getItemType());
+        } else if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsNullType(mapType.getKeyType()) || containsNullType(mapType.getValueType());
+        } else if (type.isStructType()) {
+            for (StructField field : ((StructType) type).getFields()) {
+                if (containsNullType(field.getType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static Type replaceNullType2Boolean(Type type) {
         if (type.isNull()) {
             return BooleanType.BOOLEAN;
@@ -2519,6 +2601,11 @@ public class AnalyzerUtils {
         private boolean containsNonDeterministicFunction(FunctionCallExpr expr) {
             String functionName = expr.getFunctionName();
             if (functionName == null) {
+                return false;
+            }
+            // With a consistent session timezone, unix_timestamp(x) only converts its input.
+            // Keep visiting the arguments so unix_timestamp(now()) is still rejected.
+            if (FunctionSet.UNIX_TIMESTAMP.equals(functionName) && !expr.getChildren().isEmpty()) {
                 return false;
             }
             return FunctionSet.allNonDeterministicFunctions.contains(functionName);

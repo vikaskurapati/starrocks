@@ -34,7 +34,6 @@ import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Pair;
-import com.starrocks.common.util.DebugUtil;
 import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.planner.PartitionPruner;
 import com.starrocks.planner.RangePartitionPruner;
@@ -45,8 +44,6 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.MaxLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.common.ErrorType;
-import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.ColumnFilterConverter;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
@@ -81,7 +78,14 @@ public class OptOlapPartitionPruner {
      * carries an explicit PARTITION hint, or null when the scan supplies none. Returns the surviving
      * logical partition ids (never null).
      */
-    private static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames) {
+    public static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames) {
+        return computeSelectedPartitionIds(scan, partitionNames, Lists.newArrayList());
+    }
+
+    // fullyAppliedConjuncts: receives the partition expression conjuncts the pruning applied exactly, see
+    // LogicalOlapScanOperator#getFullyAppliedPartitionConjuncts
+    private static List<Long> computeSelectedPartitionIds(LogicalScanOperator scan, PartitionNames partitionNames,
+                                                          List<ScalarOperator> fullyAppliedConjuncts) {
         OlapTable table = (OlapTable) scan.getTable();
         PartitionInfo partitionInfo = table.getPartitionInfo();
 
@@ -89,7 +93,8 @@ public class OptOlapPartitionPruner {
         if (partitionInfo.isRangePartition()) {
             selectedPartitionIds = rangePartitionPrune(table, (RangePartitionInfo) partitionInfo, scan, partitionNames);
         } else if (partitionInfo.getType() == PartitionType.LIST) {
-            selectedPartitionIds = listPartitionPrune(table, (ListPartitionInfo) partitionInfo, scan, partitionNames);
+            selectedPartitionIds = listPartitionPrune(table, (ListPartitionInfo) partitionInfo, scan, partitionNames,
+                    fullyAppliedConjuncts);
         }
 
         if (selectedPartitionIds == null) {
@@ -111,22 +116,17 @@ public class OptOlapPartitionPruner {
     }
 
     public static LogicalOlapScanOperator prunePartitions(LogicalOlapScanOperator logicalOlapScanOperator) {
-        List<Long> selectedPartitionIds =
-                computeSelectedPartitionIds(logicalOlapScanOperator, logicalOlapScanOperator.getPartitionNames());
-
-        try {
-            checkScanPartitionLimit(selectedPartitionIds.size());
-        } catch (StarRocksPlannerException e) {
-            LOG.warn("{} queryId: {}", e.getMessage(), DebugUtil.printId(ConnectContext.get().getQueryId()));
-            throw new StarRocksPlannerException(e.getMessage(), ErrorType.USER_ERROR);
-        }
+        List<ScalarOperator> fullyAppliedConjuncts = Lists.newArrayList();
+        List<Long> selectedPartitionIds = computeSelectedPartitionIds(logicalOlapScanOperator,
+                logicalOlapScanOperator.getPartitionNames(), fullyAppliedConjuncts);
 
         final Pair<ScalarOperator, List<ScalarOperator>> prunePartitionPredicate =
                 prunePartitionPredicates(logicalOlapScanOperator, selectedPartitionIds);
 
         final LogicalOlapScanOperator.Builder builder = new LogicalOlapScanOperator.Builder();
         builder.withOperator(logicalOlapScanOperator)
-                .setSelectedPartitionId(selectedPartitionIds);
+                .setSelectedPartitionId(selectedPartitionIds)
+                .setFullyAppliedPartitionConjuncts(fullyAppliedConjuncts);
 
         if (prunePartitionPredicate != null) {
             builder.setPredicate(Utils.compoundAnd(prunePartitionPredicate.first))
@@ -156,13 +156,6 @@ public class OptOlapPartitionPruner {
             ansPartitionIds = (selectedPartitionIds == null) ? newSelectedPartitionIds : selectedPartitionIds;
         }
 
-        try {
-            checkScanPartitionLimit(ansPartitionIds.size());
-        } catch (StarRocksPlannerException e) {
-            LOG.warn("{} queryId: {}", e.getMessage(), DebugUtil.printId(ConnectContext.get().getQueryId()));
-            throw new StarRocksPlannerException(e.getMessage(), ErrorType.USER_ERROR);
-        }
-
         final LogicalOlapScanOperator.Builder builder = new LogicalOlapScanOperator.Builder();
         builder.withOperator(newOlapScanOperator)
                 .setSelectedPartitionId(ansPartitionIds)
@@ -171,22 +164,6 @@ public class OptOlapPartitionPruner {
                 // use the new pruned partition predicates
                 .setPrunedPartitionPredicates(newOlapScanOperator.getPrunedPartitionPredicates());
         return builder.build();
-    }
-
-    private static void checkScanPartitionLimit(int selectedPartitionNum) throws StarRocksPlannerException {
-        int scanOlapPartitionNumLimit = 0;
-        try {
-            scanOlapPartitionNumLimit = ConnectContext.get().getSessionVariable().getScanOlapPartitionNumLimit();
-        } catch (Exception e) {
-            LOG.warn("fail to get variable scan_olap_partition_num_limit, set default value 0, msg: {}", e.getMessage());
-        }
-        if (scanOlapPartitionNumLimit > 0 && selectedPartitionNum > scanOlapPartitionNumLimit) {
-            String msg = "Exceeded the limit of number of olap table partitions to be scanned. " +
-                         "Number of partitions allowed: " + scanOlapPartitionNumLimit +
-                         ", number of partitions to be scanned: " + selectedPartitionNum +
-                         ". Please adjust the SQL or change the limit by set variable scan_olap_partition_num_limit.";
-            throw new StarRocksPlannerException(msg, ErrorType.USER_ERROR);
-        }
     }
 
     private static boolean isEqualityPredicate(ScalarOperator predicate) {
@@ -227,7 +204,14 @@ public class OptOlapPartitionPruner {
                         return lower.successor();
                     }
                 }).collect(Collectors.toList()));
-        PartitionKey maxRange =
+        // A DATETIME has microseconds, but PartitionKey.predecessor() steps back a whole second, so for an
+        // open upper bound [.., u) keep u itself: a predicate covers the partition only when it lets every value
+        // below u through, i.e. its upper bound is at least u.
+        Range<PartitionKey> maxUpperRange = Collections.max(partitionRanges,
+                (r1, r2) -> r1.upperEndpoint().compareTo(r2.upperEndpoint()));
+        boolean maxRangeExclusive = column.getType().isDatetime() &&
+                !maxUpperRange.contains(maxUpperRange.upperEndpoint());
+        PartitionKey maxRange = maxRangeExclusive ? maxUpperRange.upperEndpoint() :
                 Collections.max(partitionRanges.stream().map(range -> {
                     PartitionKey upper = range.upperEndpoint();
                     if (range.contains(upper)) {
@@ -301,7 +285,7 @@ public class OptOlapPartitionPruner {
                         upperBound.getType().matchesType(maxRange.getKeys().get(0).getType())) {
                     max.pushColumn(upperBound, upperBound.getType().getPrimitiveType());
                     int cmp = maxRange.compareTo(max);
-                    if (cmp < 0 || (0 == cmp && pcf.upperBoundInclusive)) {
+                    if (maxRangeExclusive ? cmp <= 0 : (cmp < 0 || (0 == cmp && pcf.upperBoundInclusive))) {
                         upperBind = true;
                     }
                 }
@@ -321,7 +305,7 @@ public class OptOlapPartitionPruner {
         }
 
         if (column.isAllowNull() && containsNullValue(minRange)
-                && !checkFilterNullValue(scanPredicates, logicalOlapScanOperator.getPredicate().clone())) {
+                && !remainingPredicatesRejectNullPartitionValue(scanPredicates, columnName)) {
             return null;
         }
 
@@ -329,7 +313,8 @@ public class OptOlapPartitionPruner {
     }
 
     private static List<Long> listPartitionPrune(OlapTable olapTable, ListPartitionInfo listPartitionInfo,
-                                                 LogicalScanOperator operator, PartitionNames partitionNames) {
+                                                 LogicalScanOperator operator, PartitionNames partitionNames,
+                                                 List<ScalarOperator> fullyAppliedConjuncts) {
 
         Map<ColumnRefOperator, ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap =
                 Maps.newConcurrentMap();
@@ -366,8 +351,12 @@ public class OptOlapPartitionPruner {
         ListPartitionPruner partitionPruner = new ListPartitionPruner(columnToPartitionValuesMap,
                 columnToNullPartitions, scalarOperatorList, specifyPartitionIds, listPartitionInfo);
         partitionPruner.prepareDeduceExtraConjuncts(operator);
+        if (ConnectContext.getSessionVariableOrDefault().isEnableListPartitionExpressionPruning()) {
+            partitionPruner.enablePartitionExpressionPruning();
+        }
         try {
             List<Long> prune = partitionPruner.prune();
+            fullyAppliedConjuncts.addAll(partitionPruner.getFullyAppliedExpressionConjuncts());
             if (prune == null && isTemporaryPartitionPrune) {
                 return Lists.newArrayList(partitionIds);
             } else {
@@ -499,36 +488,30 @@ public class OptOlapPartitionPruner {
         }
     }
 
-    private static boolean checkFilterNullValue(List<ScalarOperator> scanPredicates, ScalarOperator predicate) {
-        ScalarOperatorRewriter scalarRewriter = new ScalarOperatorRewriter();
-        ScalarOperator newPredicate = Utils.compoundAnd(scanPredicates);
-        boolean newPredicateFilterNulls = false;
-        boolean predicateFilterNulls = false;
-
+    // The first partition also holds the rows whose partition column is NULL. The dropped predicates are
+    // bounds on the partition column, which are NULL for those rows, so they rejected every one of them.
+    // Dropping them is only safe if the remaining predicates still reject every such row, whatever the other
+    // columns hold: with only the partition column set to NULL, they must fold to NULL or FALSE.
+    // Setting the other columns to NULL as well would let `k_id < 7` pass this check, although it keeps
+    // the NULL-partition rows whose k_id is below 7.
+    private static boolean remainingPredicatesRejectNullPartitionValue(List<ScalarOperator> scanPredicates,
+                                                                      String partitionColumnName) {
+        ScalarOperator remaining = Utils.compoundAnd(scanPredicates);
+        if (remaining == null) {
+            return false;
+        }
         BaseScalarOperatorShuttle shuttle = new BaseScalarOperatorShuttle() {
             @Override
             public ScalarOperator visitVariableReference(ColumnRefOperator variable, Void context) {
-                return ConstantOperator.createNull(variable.getType());
+                if (variable.getName().equalsIgnoreCase(partitionColumnName)) {
+                    return ConstantOperator.createNull(variable.getType());
+                }
+                return variable;
             }
         };
-
-        if (newPredicate != null) {
-            newPredicate = newPredicate.accept(shuttle, null);
-
-            ScalarOperator value = scalarRewriter.rewrite(newPredicate, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-            if ((value.isConstantRef() && ((ConstantOperator) value).isNull()) ||
-                    value.equals(ConstantOperator.createBoolean(false))) {
-                newPredicateFilterNulls = true;
-            }
-        }
-
-        predicate = predicate.accept(shuttle, null);
-        ScalarOperator value = scalarRewriter.rewrite(predicate, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-        if ((value.isConstantRef() && ((ConstantOperator) value).isNull())
-                || value.equals(ConstantOperator.createBoolean(false))) {
-            predicateFilterNulls = true;
-        }
-
-        return newPredicateFilterNulls == predicateFilterNulls;
+        ScalarOperator value = new ScalarOperatorRewriter().rewrite(remaining.clone().accept(shuttle, null),
+                ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
+        return (value.isConstantRef() && ((ConstantOperator) value).isNull()) ||
+                value.equals(ConstantOperator.createBoolean(false));
     }
 }

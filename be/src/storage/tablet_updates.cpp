@@ -1605,9 +1605,11 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
                         }
                     }
                 }
+                // Release the segment that has just been applied. Its slot is `loaded_upsert`: `i` also counts the delete
+                // files, and the keys at `i` may belong to a segment that is not applied yet.
+                state.release_upserts(loaded_upsert);
                 i++;
                 loaded_upsert++;
-                state.release_upserts(i);
             }
             if (loaded_delfile < delfile_num) {
                 DCHECK(i == del_idx);
@@ -2114,6 +2116,11 @@ Status TabletUpdates::_do_compaction(std::unique_ptr<CompactionInfo>* pinfo, con
     context.tablet_schema_hash = _tablet.schema_hash();
     context.rowset_path_prefix = _tablet.schema_hash_path();
     context.tablet_schema = cur_tablet_schema;
+    // Primary key compaction re-derives the physical form of every JSON column it merges. This is
+    // the only compaction path a primary key table has (CompactionUtils::construct_output_rowset_writer
+    // covers the others), so leaving it on the be.conf globals means a background compaction quietly
+    // undoes the table's flat_json properties with no user action at all -- and never heals.
+    context.flat_json_config = _tablet.flat_json_config();
     context.rowset_state = COMMITTED;
     context.segments_overlap = NONOVERLAPPING;
     context.max_rows_per_segment =
@@ -4347,6 +4354,10 @@ Status TabletUpdates::convert_from(const std::shared_ptr<Tablet>& base_tablet, i
         writer_context.tablet_schema_hash = _tablet.schema_hash();
         writer_context.rowset_path_prefix = _tablet.schema_hash_path();
         writer_context.tablet_schema = _tablet.tablet_schema();
+        // Base tablet, for the same reason as SchemaChangeHandler::_convert_historical_rowsets: the
+        // new tablet has no flat_json_config until ReportHandler reconciles it, long after this
+        // conversion has rewritten every rowset.
+        writer_context.flat_json_config = base_tablet->flat_json_config();
         writer_context.rowset_state = VISIBLE;
         writer_context.version = src_rowset->version();
         writer_context.segments_overlap = NONOVERLAPPING;
@@ -4609,6 +4620,8 @@ Status TabletUpdates::reorder_from(const std::shared_ptr<Tablet>& base_tablet, i
         writer_context.tablet_schema_hash = _tablet.schema_hash();
         writer_context.rowset_path_prefix = _tablet.schema_hash_path();
         writer_context.tablet_schema = tschema;
+        // Base tablet; see convert_from above.
+        writer_context.flat_json_config = base_tablet->flat_json_config();
         writer_context.rowset_state = VISIBLE;
         writer_context.version = src_rowset->version();
         writer_context.segments_overlap = src_rowset->rowset_meta()->segments_overlap();
@@ -5373,7 +5386,7 @@ Status TabletUpdates::get_column_values(const std::vector<uint32_t>& column_ids,
                                         bool with_default, std::map<uint32_t, std::vector<uint32_t>>& rowids_by_rssid,
                                         MutableColumns* columns, void* state,
                                         const TabletSchemaCSPtr& read_tablet_schema,
-                                        const std::map<string, string>* column_to_expr_value, bool pad_char) {
+                                        const std::map<string, string>* column_to_expr_value) {
     std::vector<uint32_t> unique_column_ids;
     for (unsigned int column_id : column_ids) {
         const TabletColumn& tablet_column = read_tablet_schema->column(column_id);
@@ -5511,11 +5524,6 @@ Status TabletUpdates::get_column_values(const std::vector<uint32_t>& column_ids,
                 }
                 RETURN_IF_ERROR(col_iter->init(iter_opts));
                 RETURN_IF_ERROR(col_iter->fetch_values_by_rowid(rowids.data(), rowids.size(), (*columns)[i].get()));
-                // padding char columns
-                const auto& field = read_tablet_schema->schema()->field(column_ids[i]);
-                if (pad_char && field->type()->type() == TYPE_CHAR) {
-                    ChunkHelper::padding_char_column(read_tablet_schema, *field, (*columns)[i].get());
-                }
             }
         }
     }
@@ -5567,11 +5575,6 @@ Status TabletUpdates::get_column_values(const std::vector<uint32_t>& column_ids,
             }
             RETURN_IF_ERROR(col_iter->init(iter_opts));
             RETURN_IF_ERROR(col_iter->fetch_values_by_rowid(rowids.data(), rowids.size(), (*columns)[i].get()));
-            // padding char columns
-            const auto& field = read_tablet_schema->schema()->field(column_ids[i]);
-            if (pad_char && field->type()->type() == TYPE_CHAR) {
-                ChunkHelper::padding_char_column(read_tablet_schema, *field, (*columns)[i].get());
-            }
         }
     }
     return Status::OK();

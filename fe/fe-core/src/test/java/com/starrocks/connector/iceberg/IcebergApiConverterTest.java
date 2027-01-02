@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.IcebergView;
 import com.starrocks.common.DdlException;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
@@ -65,6 +66,9 @@ import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.StructProjection;
+import org.apache.iceberg.view.SQLViewRepresentation;
+import org.apache.iceberg.view.View;
+import org.apache.iceberg.view.ViewVersion;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -100,6 +104,30 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class IcebergApiConverterTest {
+
+    @Test
+    public void testToViewCopiesPropertiesForEachWrapper() {
+        View source = mock(View.class);
+        ViewVersion version = mock(ViewVersion.class);
+        SQLViewRepresentation sql = mock(SQLViewRepresentation.class);
+        Map<String, String> properties = Map.of("comment", "original");
+        when(source.name()).thenReturn("v");
+        when(source.properties()).thenReturn(properties);
+        when(source.schema()).thenReturn(new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+        when(source.currentVersion()).thenReturn(version);
+        when(source.sqlFor("starrocks")).thenReturn(sql);
+        when(sql.sql()).thenReturn("SELECT 1 AS id");
+        when(version.defaultNamespace()).thenReturn(Namespace.of("db"));
+
+        IcebergView first = IcebergApiConverter.toView("catalog", "db", source);
+        IcebergView second = IcebergApiConverter.toView("catalog", "db", source);
+        first.getProperties().put("comment", "wrapper-only");
+        first.getFullSchema().get(0).setName("wrapper-only");
+        assertEquals("original", second.getProperties().get("comment"));
+        assertEquals("original", second.getComment());
+        assertEquals("original", source.properties().get("comment"));
+        assertEquals("id", second.getFullSchema().get(0).getName());
+    }
 
     @Test
     public void testGetHdfsFileFormat() {
@@ -798,6 +826,63 @@ public class IcebergApiConverterTest {
         assertMinimalDecimalBound(metrics.upperBounds().get(1), 9, 2, 123456L);
         assertFalse(metrics.lowerBounds().containsKey(2));
         assertFalse(metrics.upperBounds().containsKey(2));
+    }
+
+    // BE reports bounds for every Parquet leaf column, including fields nested in a struct, list elements and map
+    // values. Those decimal bounds must be converted the same way as top-level ones: left little-endian, a reader
+    // decodes decimal(9,2) bound -123.45 as a different value and may skip a file that matches. Non-decimal bounds
+    // stay as they are.
+    @Test
+    public void testBuildDataFileMetricsNestedDecimalBounds() {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "s", Types.StructType.of(
+                        Types.NestedField.optional(3, "d32", Types.DecimalType.of(9, 2)),
+                        Types.NestedField.optional(4, "d64", Types.DecimalType.of(18, 5)),
+                        Types.NestedField.optional(5, "d128", Types.DecimalType.of(38, 5)))),
+                Types.NestedField.optional(6, "l", Types.ListType.ofOptional(7, Types.DecimalType.of(9, 2))),
+                Types.NestedField.optional(8, "m", Types.MapType.ofOptional(9, 10, Types.StringType.get(),
+                        Types.DecimalType.of(18, 5))));
+        Table nativeTable = mock(Table.class);
+        when(nativeTable.schema()).thenReturn(schema);
+
+        Map<Integer, ByteBuffer> lowerBounds = new HashMap<>();
+        Map<Integer, ByteBuffer> upperBounds = new HashMap<>();
+        lowerBounds.put(1, rawLittleEndianStat(7, 4));
+        upperBounds.put(1, rawLittleEndianStat(70000, 4));
+        lowerBounds.put(3, rawLittleEndianStat(-12345L, 4));
+        upperBounds.put(3, rawLittleEndianStat(123456L, 4));
+        lowerBounds.put(4, rawLittleEndianStat(150000L, 8));
+        upperBounds.put(4, rawLittleEndianStat(999999999999L, 8));
+        lowerBounds.put(5, rawPaddedBigEndianStat(-150000L, 16));
+        upperBounds.put(5, rawPaddedBigEndianStat(250000L, 16));
+        // keyed by the list element id and the map value id
+        lowerBounds.put(7, rawLittleEndianStat(-500L, 4));
+        upperBounds.put(7, rawLittleEndianStat(77777L, 4));
+        lowerBounds.put(10, rawLittleEndianStat(12L, 8));
+        upperBounds.put(10, rawLittleEndianStat(4000000000L, 8));
+
+        TIcebergColumnStats columnStats = new TIcebergColumnStats();
+        columnStats.setLower_bounds(lowerBounds);
+        columnStats.setUpper_bounds(upperBounds);
+        TIcebergDataFile dataFile = new TIcebergDataFile();
+        dataFile.setFormat("parquet");
+        dataFile.setColumn_stats(columnStats);
+
+        Metrics metrics = IcebergApiConverter.buildDataFileMetrics(dataFile, nativeTable);
+
+        assertMinimalDecimalBound(metrics.lowerBounds().get(3), 9, 2, -12345L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(3), 9, 2, 123456L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(4), 18, 5, 150000L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(4), 18, 5, 999999999999L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(5), 38, 5, -150000L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(5), 38, 5, 250000L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(7), 9, 2, -500L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(7), 9, 2, 77777L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(10), 18, 5, 12L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(10), 18, 5, 4000000000L);
+        assertEquals(7, (int) Conversions.fromByteBuffer(Types.IntegerType.get(), metrics.lowerBounds().get(1)));
+        assertEquals(70000, (int) Conversions.fromByteBuffer(Types.IntegerType.get(), metrics.upperBounds().get(1)));
     }
 
     // Mimics ParquetFileWriter::_statistics' EncodeMin/EncodeMax for decimal32/decimal64: the raw

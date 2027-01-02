@@ -43,6 +43,7 @@ target_link_libraries(ExecSchemaScannerCore PUBLIC
 
 set(EXEC_JOIN_CORE_FILES
     join/join_hash_table_descriptor.cpp
+    join/null_aware_key_index.cpp
     join/join_key_constructor.cpp
     join/join_hash_table.cpp
     join/join_hash_map_factory.cpp
@@ -128,6 +129,7 @@ set(PIPELINE_OPERATORS_BATCH_SRCS
     pipeline/exchange/multi_cast_local_exchange_sink_operator.cpp
     pipeline/exchange/multi_cast_local_exchange_source_operator.cpp
     pipeline/exchange/split_local_exchange.cpp
+    pipeline/exchange/row_delta_file_shuffle_exchanger.cpp
     pipeline/exchange/sink_buffer.cpp
     pipeline/limit_operator.cpp
     pipeline/offset_operator.cpp
@@ -299,6 +301,7 @@ set(EXEC_DATA_SINK_COMPAT_FILES
     data_sinks/data_sink_factory.cpp
     data_sinks/data_sink_pipeline.cpp
     data_sinks/pipeline_sink_builder.cpp
+    data_sinks/delta_lake_table_sink_pipeline_builder.cpp
     data_sinks/hive_table_sink_pipeline_builder.cpp
     data_sinks/paimon_table_sink_pipeline_builder.cpp
     data_sinks/table_function_table_sink_pipeline_builder.cpp
@@ -400,4 +403,5 @@ target_link_libraries(Exec PRIVATE
     ConnectorFile
     ConnectorHive
     ConnectorIceberg
+    ConnectorDeltaLake
 )

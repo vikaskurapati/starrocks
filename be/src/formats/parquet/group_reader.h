@@ -82,7 +82,7 @@ struct GroupReaderParam {
 
     // Non-owning pointer to the scanner context. Provides access to all
     // context-derived fields (partition columns, not-existed slots, options,
-    // global dicts, etc.) without copying them into every GroupReaderParam.
+    // etc.) without copying them into every GroupReaderParam.
     // Always non-null when used from FileReader; may be null in unit tests.
     // Non-const because unit tests need to populate the context fields after
     // construction; GroupReader treats it as read-only by convention.
@@ -153,6 +153,9 @@ private:
     bool _try_to_use_dict_filter(const GroupReaderParam::Column& column, ExprContext* ctx,
                                  std::vector<std::string>& sub_field_path, bool is_decode_needed);
     Status _prepare_column_readers() const;
+    // Global late materialization lookup: shrink _range to exactly the requested rows, reading at most the _row_id
+    // column, before the pages of the other columns are planned.
+    Status _locate_lookup_rows();
 
     // ── get_next() pipeline phases ───────────────────────────────────────────
 
@@ -248,8 +251,6 @@ private:
     ColumnReaderOptions _column_reader_opts;
 
     int64_t _end_offset = 0;
-
-    bool _global_dict_applied_in_group = false;
 
     SparseRange<uint64_t> _range;
     SparseRangeIterator<uint64_t> _range_iter;

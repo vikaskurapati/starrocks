@@ -17,6 +17,7 @@
 
 #define private public
 
+#include <cmath>
 #include <limits>
 #include <random>
 #include <string>
@@ -55,6 +56,33 @@ TEST(TimestampValueTest, normal) {
         a.from_unix_second(v.to_unix_second());
         LOG(INFO) << "UNIX TIMESTAMP: " << a;
     }
+}
+
+TEST(TimestampValueTest, timeToLiteral) {
+    // [-]HHMMSS
+    ASSERT_EQ(0, timestamp::time_to_literal(0));
+    ASSERT_EQ(10, timestamp::time_to_literal(10));
+    ASSERT_EQ(130, timestamp::time_to_literal(90));
+    ASSERT_EQ(4000, timestamp::time_to_literal(2400));
+    ASSERT_EQ(212102, timestamp::time_to_literal(76862));
+    // 838:59:59, the largest TIME
+    ASSERT_EQ(8385959, timestamp::time_to_literal(3020399));
+
+    ASSERT_EQ(-10, timestamp::time_to_literal(-10));
+    ASSERT_EQ(-130, timestamp::time_to_literal(-90));
+    ASSERT_EQ(-4000, timestamp::time_to_literal(-2400));
+    ASSERT_EQ(-212102, timestamp::time_to_literal(-76862));
+    ASSERT_EQ(-8385959, timestamp::time_to_literal(-3020399));
+
+    // a fraction of a second is dropped
+    ASSERT_EQ(10, timestamp::time_to_literal(10.9));
+    ASSERT_EQ(-10, timestamp::time_to_literal(-10.9));
+    ASSERT_EQ(0, timestamp::time_to_literal(-0.5));
+    // not -0
+    ASSERT_FALSE(std::signbit(timestamp::time_to_literal(-0.5)));
+    // A TIME of more than 2^63 / 10000 hours, which a cast from a large integer can make: the literal must not overflow
+    ASSERT_EQ(1e19, timestamp::time_to_literal(3.6e18));
+    ASSERT_EQ(-1e19, timestamp::time_to_literal(-3.6e18));
 }
 
 TEST(TimestampValueTest, toString) {
@@ -112,6 +140,37 @@ TEST(TimestampValueTest, calculate) {
     {
         auto v = TimestampValue::create(2004, 2, 29, 23, 30, 30).add<TimeUnit::MONTH>(13);
         ASSERT_EQ("2005-03-29 23:30:30", v.to_string());
+    }
+}
+
+// An offset that leaves the date range must give an invalid timestamp (NULL in SQL), never a wrapped
+// value that happens to fall back inside the range.
+TEST(TimestampValueTest, add_out_of_range) {
+    const TimestampValue base = TimestampValue::create(2020, 1, 1, 0, 0, 0);
+    ASSERT_FALSE(base.add<TimeUnit::MONTH>(141206412).is_valid());
+    ASSERT_FALSE(base.add<TimeUnit::QUARTER>(47068804).is_valid());
+    ASSERT_FALSE(base.add<TimeUnit::WEEK>(613566757).is_valid());
+    ASSERT_FALSE(TimestampValue::create(9999, 12, 1, 12, 0, 0).add<TimeUnit::MONTH>(1).is_valid());
+    ASSERT_EQ("9999-12-31 12:00:00",
+              TimestampValue::create(9999, 1, 31, 12, 0, 0).add<TimeUnit::MONTH>(11).to_string());
+
+    // seconds_sub(ts, INT_MIN) adds 2^31 seconds; negating the count in 32 bits used to subtract them instead.
+    const int64_t minus_int_min = -int64_t(std::numeric_limits<int32_t>::min());
+    ASSERT_EQ("2088-01-19 03:14:08", base.add<TimeUnit::SECOND>(minus_int_min).to_string());
+    ASSERT_EQ("2088-01-19 03:14:08",
+              TimestampValue{timestamp::sub<TimeUnit::SECOND>(base.timestamp(), std::numeric_limits<int32_t>::min())}
+                      .to_string());
+
+    // A 64-bit count is rejected before any arithmetic, so it can neither overflow nor wrap back into range:
+    // a day-or-longer count outside INT, a sub-day count whose microseconds overflow, and -INT64_MIN in sub().
+    for (int64_t count : {minus_int_min, std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()}) {
+        ASSERT_FALSE(base.add<TimeUnit::DAY>(count).is_valid()) << count;
+        ASSERT_FALSE(base.add<TimeUnit::YEAR>(count).is_valid()) << count;
+    }
+    for (int64_t count : {std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()}) {
+        ASSERT_FALSE(base.add<TimeUnit::MICROSECOND>(count).is_valid()) << count;
+        ASSERT_FALSE(base.add<TimeUnit::HOUR>(count).is_valid()) << count;
+        ASSERT_FALSE(TimestampValue{timestamp::sub<TimeUnit::SECOND>(base.timestamp(), count)}.is_valid()) << count;
     }
 }
 

@@ -103,6 +103,12 @@ Status GroupReader::init() {
 
 Status GroupReader::prepare() {
     RETURN_IF_ERROR(_prepare_column_readers());
+    RETURN_IF_ERROR(_locate_lookup_rows());
+    if (_is_group_filtered) {
+        // None of the requested rows is here: plan no IO at all.
+        _has_prepared = true;
+        return Status::OK();
+    }
 
     if (_range.span_size() != get_row_group_metadata()->num_rows) {
         for (const auto& pair : _column_readers) {
@@ -139,6 +145,39 @@ Status GroupReader::prepare() {
     }
 
     _has_prepared = true;
+    return Status::OK();
+}
+
+Status GroupReader::_locate_lookup_rows() {
+    const auto* wanted = _param.scan_ctx->lookup_row_id_ranges;
+    if (wanted == nullptr) {
+        return Status::OK();
+    }
+    const auto& reserved_slots = _param.scan_ctx->reserved_field_slots;
+    auto slot = std::find_if(reserved_slots.begin(), reserved_slots.end(),
+                             [](const SlotDescriptor* s) { return s->col_name() == formats::kIcebergRowIdColumnName; });
+    if (slot == reserved_slots.end()) {
+        return Status::OK();
+    }
+    auto* reader = down_cast<IcebergRowIdReader*>(_column_readers.at((*slot)->id()).get());
+
+    if (_range.span_size() != get_row_group_metadata()->num_rows) {
+        reader->select_offset_index(_range, _row_group_first_row);
+    }
+    std::vector<SharedBufferedInputStream::IORange> ranges;
+    if (config::parquet_coalesce_read_enable && _param.sb_stream != nullptr) {
+        int64_t end_offset = 0;
+        reader->collect_column_io_range(&ranges, &end_offset, ColumnIOType::PAGES, true);
+        RETURN_IF_ERROR(_param.sb_stream->set_io_ranges(ranges, true));
+    }
+    ASSIGN_OR_RETURN(_range, reader->locate_rows(*wanted, _range, _param.chunk_size));
+    if (!ranges.empty()) {
+        _param.sb_stream->release_io_ranges(ranges);
+    }
+    // The located rows satisfy the _row_id predicate by construction. Evaluating it again would cost one expression
+    // tree walk per located run.
+    _column_materializer->clear_post_read_conjuncts((*slot)->id());
+    _is_group_filtered = _range.empty();
     return Status::OK();
 }
 
@@ -582,7 +621,6 @@ StatusOr<Datum> GroupReader::_get_extended_bigint_value(SlotId slot_id) const {
 
 Status GroupReader::_create_column_readers() {
     SCOPED_RAW_TIMER(&_param.stats->column_reader_init_ns);
-    _global_dict_applied_in_group = false;
     ColumnReaderOptions& opts = _column_reader_opts;
     opts.file_meta_data = _param.file_metadata;
     if (_param.scan_ctx == nullptr) {
@@ -700,13 +738,6 @@ Status GroupReader::_create_column_readers() {
         }
     }
 
-    if (_param.stats != nullptr) {
-        _param.stats->global_dict_total_row_groups++;
-        if (_global_dict_applied_in_group) {
-            _param.stats->global_dict_applied_row_groups++;
-        }
-    }
-
     return Status::OK();
 }
 
@@ -752,22 +783,6 @@ StatusOr<ColumnReaderPtr> GroupReader::_create_column_reader(const GroupReaderPa
                 ASSIGN_OR_RETURN(column_reader,
                                  ColumnReaderFactory::create(_column_reader_opts, schema_node, column.slot_type(),
                                                              column.t_lake_schema_field));
-            }
-        }
-        auto* global_dictmaps = _param.scan_ctx->global_dictmaps;
-        if (global_dictmaps->contains(column.slot_id())) {
-            GlobalDictReaderKind kind = GlobalDictReaderKind::kNone;
-            ASSIGN_OR_RETURN(column_reader, ColumnReaderFactory::create(
-                                                    std::move(column_reader), global_dictmaps->at(column.slot_id()),
-                                                    column.slot_id(), _row_group_metadata->num_rows, &kind));
-            if (_param.stats != nullptr && kind != GlobalDictReaderKind::kNone) {
-                _param.stats->global_dict_applied_slots++;
-                if (kind == GlobalDictReaderKind::kDictCode) {
-                    _param.stats->global_dict_dict_code_reader_slots++;
-                } else if (kind == GlobalDictReaderKind::kLowRowsEncode) {
-                    _param.stats->global_dict_encode_reader_slots++;
-                }
-                _global_dict_applied_in_group = true;
             }
         }
         if (column_reader == nullptr) {

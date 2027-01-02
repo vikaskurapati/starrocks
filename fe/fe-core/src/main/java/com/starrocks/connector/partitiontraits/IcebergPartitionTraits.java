@@ -101,6 +101,53 @@ public class IcebergPartitionTraits extends DefaultTraits {
         return result;
     }
 
+    @Override
+    public Map<String, long[]> getPartitionScanSizes(List<String> partitionNames) {
+        Map<String, long[]> result = new HashMap<>();
+        List<PartitionInfo> partitions = getPartitions(partitionNames);
+        for (int i = 0; i < partitionNames.size() && i < partitions.size(); i++) {
+            if (partitions.get(i) instanceof Partition partition
+                    && partition.getDataFileCount() >= 0 && partition.getDataFileSizeInBytes() >= 0) {
+                result.put(partitionNames.get(i),
+                        new long[] {partition.getDataFileCount(), partition.getDataFileSizeInBytes(),
+                                partition.getRecordCount()});
+            }
+        }
+        return result;
+    }
+
+    // Exact live row count per partition, only for partitions without any delete: record_count is then the number
+    // of rows a read returns. A partition with a position or equality delete, or whose counts are unknown, is left
+    // out - record_count minus deletes is only a lower bound (see liveRowCountForExtrapolation) - and so is every
+    // partition when the snapshot reports equality deletes, which may apply across partitions.
+    public Map<String, Long> getExactPartitionRowCounts(List<String> partitionNames) {
+        Map<String, Long> result = new HashMap<>();
+        if (snapshotHasEqualityDeletes(readSnapshot())) {
+            return result;
+        }
+        List<PartitionInfo> partitions = getPartitions(partitionNames);
+        for (int i = 0; i < partitionNames.size() && i < partitions.size(); i++) {
+            if (partitions.get(i) instanceof Partition partition) {
+                long rows = exactRowCount(partition.getRecordCount(), partition.getPositionDeleteRecordCount(),
+                        partition.getEqualityDeleteRecordCount());
+                if (rows > 0) {
+                    result.put(partitionNames.get(i), rows);
+                }
+            }
+        }
+        return result;
+    }
+
+    // Whether the snapshot this table reads carries equality deletes.
+    public boolean readsEqualityDeletes() {
+        return snapshotHasEqualityDeletes(readSnapshot());
+    }
+
+    // Package-private for unit testing. record_count when both delete counts are known to be zero, else -1.
+    static long exactRowCount(long recordCount, long positionDeleteRecordCount, long equalityDeleteRecordCount) {
+        return positionDeleteRecordCount == 0 && equalityDeleteRecordCount == 0 && recordCount > 0 ? recordCount : -1;
+    }
+
     private Snapshot readSnapshot() {
         Optional<Long> snapshotId = readVersionRange().end();
         return snapshotId.map(id -> ((IcebergTable) table).getNativeTable().snapshot(id)).orElse(null);
@@ -129,7 +176,9 @@ public class IcebergPartitionTraits extends DefaultTraits {
     // Returns -1 when:
     //  - record_count is unknown; or
     //  - any equality deletes are present: equality_delete_record_count counts delete predicates, not rows
-    //    removed - one predicate can match many rows - so record_count minus deletes is not a lower bound.
+    //    removed - one predicate can match many rows - so record_count minus deletes is not a lower bound; or
+    //  - the position deletes may remove every row: a read that returns none is then no contradiction, and
+    //    the partition is recorded with zero rows instead of failing every time it is collected.
     static long liveRowCountForExtrapolation(long recordCount, long positionDeleteRecordCount,
                                              long equalityDeleteRecordCount) {
         if (recordCount <= 0) {
@@ -139,6 +188,9 @@ public class IcebergPartitionTraits extends DefaultTraits {
             return -1;
         }
         long posDelete = Math.max(0, positionDeleteRecordCount);
+        if (posDelete >= recordCount) {
+            return -1;
+        }
         return Math.max(1, recordCount - posDelete);
     }
 

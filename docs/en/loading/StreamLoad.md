@@ -320,7 +320,7 @@ Merge Commit supports both synchronous and asynchronous modes. Each mode has adv
 
 - Merge Commit only supports merging **homogeneous** loading requests into a single database and table. "Homogeneous" indicates that the Stream Load parameters are identical, including: common parameters, JSON format parameters, CSV format parameters, `opt_properties`, and Merge Commit parameters.
 - For loading CSV-formatted data, you must ensure that each row ends with a line separator. `skip_header` is not supported.
-- The Arrow format is not supported. A request in this format that enables Merge Commit is rejected.
+- The Arrow format is not supported. From v4.2.1 onwards, a request in this format that enables Merge Commit is rejected.
 - The server automatically generates labels for transactions. They will be ignored if specified.
 - Merge Commit merges multiple loading requests into a single transaction. If one request contains data quality issues, all requests in the transaction will fail.
 
@@ -335,6 +335,26 @@ Stream Load does not allow you to query the result of a load job by using the SH
 #### Cancel a Stream Load job
 
 Stream Load does not allow you to cancel a load job. If a load job times out or encounters errors, StarRocks automatically cancels the job.
+
+### Load native GEO values (experimental)
+
+On an isolated test cluster, set `enable_experimental_geo_table=true` in `fe.conf` before starting each FE. In a test database named `geo_demo`, create nullable scalar GEO value columns in a Duplicate Key table. Use the `columns` header to read `raw_g` and `raw_p` as text and construct both GEO values explicitly. The CSV example uses WKT. The JSON example uses hex-encoded WKB.
+
+```sql
+CREATE TABLE geo_demo.places (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+```
+
+```bash
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" \
+  --data-binary '1|POINT (1 2)|POINT (1 2)' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: json' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'EPSG:3857')" \
+  --data-binary '{"id":2,"raw_g":"0101000000000000000000f03f0000000000000040","raw_p":"0101000000000000000000f03f0000000000000040"}' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+```
+
+A CSV `\N` or JSON `null` yields SQL `NULL`. `POINT EMPTY` is a non-NULL geometry. These constructors also return SQL `NULL` for malformed WKT or decoded WKB. The mapped `NULL` can be written to a nullable GEO column with `strict_mode: true`. `max_filter_ratio` counts rows filtered by the load, so `max_filter_ratio: 0` still allows this result.
 
 ### Parameter configurations
 

@@ -15,12 +15,18 @@
 #include "storage/tablet_updates_test.h"
 
 #include <atomic>
+#include <chrono>
+#include <numeric>
 #include <random>
 #include <set>
+#include <thread>
 #include <tuple>
 
+#include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
+#include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "common/config_compaction_fwd.h"
 #include "common/config_primary_key_fwd.h"
@@ -32,9 +38,11 @@
 #include "runtime/runtime_state.h"
 #include "script/script.h"
 #include "storage/chunk_helper.h"
+#include "storage/delta_writer.h"
 #include "storage/local_primary_key_recover.h"
 #include "storage/manual_compaction.h"
 #include "storage/primary_key_dump.h"
+#include "storage/primary_key_geo_test_data.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/rowset_update_state.h"
 #include "storage/storage_metrics.h"
@@ -348,6 +356,113 @@ static ssize_t read_tablet_and_compare_nullable_sort_key(const TabletSharedPtr& 
         }
     }
     return count;
+}
+
+TEST_F(TabletUpdatesTest, native_geo_primary_key_lifecycle) {
+    PrimaryKeyGeoTestData data;
+    TCreateTabletReq request;
+    request.tablet_id = next_id();
+    request.__set_version(1);
+    request.tablet_schema.schema_hash = 1;
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+    request.tablet_schema.columns = data.columns();
+    auto* engine = StorageEngine::instance();
+    ASSERT_OK(engine->create_tablet(request));
+    _tablet = engine->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(nullptr, _tablet);
+    _tablet->set_enable_persistent_index(true);
+
+    auto schema = ChunkHelper::convert_schema(_tablet->tablet_schema());
+    auto descriptors = data.slots();
+    std::vector<SlotDescriptor*> slots;
+    for (auto& slot : descriptors) slots.push_back(&slot);
+    auto publish = [&](int version, const PrimaryKeyGeoTestData::Batches& batches, bool deleting) {
+        DeltaWriterOptions options{};
+        options.tablet_id = request.tablet_id;
+        options.schema_hash = request.tablet_schema.schema_hash;
+        options.txn_id = next_id();
+        options.partition_id = request.tablet_id;
+        options.slots = &slots;
+        options.replica_state = ReplicaState::Primary;
+        ASSIGN_OR_ABORT(auto writer, DeltaWriter::open(options, _compaction_mem_tracker.get()));
+        for (size_t i = 0; i < batches.size(); ++i) {
+            auto chunk = data.chunk(schema, batches[i], deleting);
+            std::vector<uint32_t> indexes(chunk->num_rows());
+            std::iota(indexes.begin(), indexes.end(), 0);
+            ASSERT_OK(writer->write(*chunk, indexes.data(), 0, indexes.size()));
+            if (i == 1 && batches.size() == 3) ASSERT_OK(writer->manual_flush());
+        }
+        ASSERT_OK(writer->close());
+        ASSERT_OK(writer->commit());
+        if (batches.size() == 3) {
+            ASSERT_EQ(2, writer->committed_rowset()->num_segments());
+            EXPECT_EQ(5, writer->committed_rowset()->num_rows());
+        }
+        if (deleting) {
+            EXPECT_GT(writer->committed_rowset()->num_delete_files(), 0);
+        }
+        std::map<TabletInfo, std::pair<RowsetSharedPtr, bool>> committed;
+        engine->txn_manager()->get_txn_related_tablets(options.txn_id, options.partition_id, &committed);
+        ASSERT_EQ(1, committed.size());
+        ASSERT_OK(engine->txn_manager()->publish_txn(options.partition_id, _tablet, options.txn_id, version,
+                                                     committed.begin()->second.first));
+    };
+    auto read = [&](int version, const PrimaryKeyGeoTestData::Expected& expected) {
+        ASSERT_NO_FATAL_FAILURE(data.check_schema(*_tablet->tablet_schema()));
+        TabletReader reader(_tablet, Version(0, version), schema);
+        auto iter = create_tablet_iterator(reader, schema);
+        ASSERT_NE(nullptr, iter);
+        DeferOp close([&] { iter->close(); });
+        auto result = ChunkFactory::new_chunk(schema, expected.size());
+        auto chunk = ChunkFactory::new_chunk(schema, expected.size());
+        for (auto status = iter->get_next(chunk.get()); !status.is_end_of_file();
+             chunk->reset(), status = iter->get_next(chunk.get())) {
+            ASSERT_OK(status);
+            result->append(*chunk);
+        }
+        data.check_rows(*result, expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(data.write_history(publish, read));
+
+    std::vector<RowsetSharedPtr> original, inputs, output;
+    ASSERT_OK(_tablet->updates()->get_applied_rowsets(2, &original));
+    ASSERT_FALSE(original.empty());
+    DelVectorPtr deleted;
+    ASSERT_OK(engine->update_manager()->get_del_vec(
+            _tablet->data_dir()->get_meta(), {request.tablet_id, original.back()->rowset_meta()->get_rowset_seg_id()},
+            3, &deleted));
+    ASSERT_EQ(1, deleted->cardinality());
+    ASSERT_TRUE(deleted->roaring()->contains(0));
+
+    constexpr int version = PrimaryKeyGeoTestData::kLastWriteVersion;
+    ASSERT_OK(_tablet->updates()->get_applied_rowsets(version, &inputs));
+    ASSERT_GT(std::count_if(inputs.begin(), inputs.end(), [](const auto& rowset) { return rowset->num_rows() > 0; }),
+              1);
+    std::vector<uint32_t> ids;
+    for (const auto& rowset : inputs) ids.push_back(rowset->rowset_meta()->get_rowset_seg_id());
+    ASSERT_OK(_tablet->updates()->compaction(_compaction_mem_tracker.get(), ids));
+    _tablet->updates()->wait_apply_done();
+    ASSERT_OK(_tablet->updates()->get_applied_rowsets(version, &output));
+    ASSERT_EQ(1, output.size());
+    ASSERT_GT(output.front()->num_segments(), 0);
+    EXPECT_EQ(ids.end(), std::ranges::find(ids, output.front()->rowset_meta()->get_rowset_seg_id()));
+    ASSERT_NO_FATAL_FAILURE(read(version, data.final_rows(data.kReinserted)));
+
+    _tablet->save_meta();
+    PersistentIndexMetaPB index_meta;
+    ASSERT_OK(TabletMetaManager::get_persistent_index_meta(_tablet->data_dir(), request.tablet_id, &index_meta));
+    EXPECT_EQ(version, index_meta.version().major_number());
+    EXPECT_EQ(1, index_meta.version().minor_number());
+    ASSERT_TRUE(engine->update_manager()->index_cache().try_remove_by_key(request.tablet_id));
+
+    auto reopened = load_same_tablet_from_store(_tablet);
+    _tablet.swap(reopened);
+    ASSERT_NO_FATAL_FAILURE(read(version, data.final_rows(data.kReinserted)));
+    _tablet.swap(reopened);
+    ASSERT_NO_FATAL_FAILURE(publish(version + 1, {{data.kUpdated}}, false));
+    ASSERT_NO_FATAL_FAILURE(read(version + 1, data.final_rows(data.kUpdated)));
 }
 
 void TabletUpdatesTest::test_writeread(bool enable_persistent_index) {
@@ -3182,6 +3297,69 @@ TEST_F(TabletUpdatesTest, get_column_values_with_persistent_index) {
     test_get_column_values(true);
 }
 
+// A row-mode partial update fills the columns a new key does not write from their declared defaults, through
+// get_column_values(with_default = true). A string column declared `DEFAULT 'NULL'` gets the string "NULL",
+// which is what an INSERT that leaves the column out writes. FE sends no default for `DEFAULT NULL`, so a
+// column without one still gets NULL.
+TEST_F(TabletUpdatesTest, get_column_values_string_null_text_default) {
+    TCreateTabletReq request;
+    request.tablet_id = rand();
+    request.__set_version(1);
+    request.__set_version_hash(0);
+    request.tablet_schema.schema_hash = rand();
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+
+    TColumn pk;
+    pk.column_name = "pk";
+    pk.__set_is_key(true);
+    pk.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
+    request.tablet_schema.columns.emplace_back(pk);
+
+    // v_text VARCHAR(10) NULL DEFAULT 'NULL'
+    TColumn v_text;
+    v_text.column_name = "v_text";
+    v_text.__set_is_key(false);
+    v_text.__set_is_allow_null(true);
+    v_text.__set_default_value("NULL");
+    v_text.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 10));
+    request.tablet_schema.columns.emplace_back(v_text);
+
+    // v_null VARCHAR(10) NULL DEFAULT NULL
+    TColumn v_null;
+    v_null.column_name = "v_null";
+    v_null.__set_is_key(false);
+    v_null.__set_is_allow_null(true);
+    v_null.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 10));
+    request.tablet_schema.columns.emplace_back(v_null);
+
+    ASSERT_OK(StorageEngine::instance()->create_tablet(request));
+    auto tablet = StorageEngine::instance()->tablet_manager()->get_tablet(request.tablet_id, false);
+    ASSERT_TRUE(tablet != nullptr);
+    DeferOp del_tablet([&]() {
+        (void)StorageEngine::instance()->tablet_manager()->drop_tablet(tablet->tablet_id());
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    std::vector<uint32_t> read_column_ids = {1, 2};
+    MutableColumns read_columns(read_column_ids.size());
+    for (size_t i = 0; i < read_column_ids.size(); i++) {
+        const auto& tablet_column = tablet->tablet_schema()->column(read_column_ids[i]);
+        auto column = ChunkFactory::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
+        read_columns[i] = column->clone_empty();
+    }
+    // No existing row to read, only the default row a new key takes.
+    std::map<uint32_t, std::vector<uint32_t>> rowids_by_rssid;
+    ASSERT_OK(tablet->updates()->get_column_values(read_column_ids, 0, /*with_default=*/true, rowids_by_rssid,
+                                                   &read_columns, nullptr, tablet->tablet_schema()));
+    ASSERT_EQ(1, read_columns[0]->size());
+    ASSERT_FALSE(read_columns[0]->is_null(0));
+    ASSERT_EQ("NULL", read_columns[0]->get(0).get_slice().to_string());
+    ASSERT_EQ(1, read_columns[1]->size());
+    ASSERT_TRUE(read_columns[1]->is_null(0));
+}
+
 void TabletUpdatesTest::test_get_column_values_with_invalid_rssid(bool enable_persistent_index) {
     auto orig = config::vertical_compaction_max_columns_per_group;
     config::vertical_compaction_max_columns_per_group = 5;
@@ -3699,6 +3877,154 @@ TEST_F(TabletUpdatesTest, multiple_delete_and_upsert) {
         }
     }
     ASSERT_TRUE(count == keys.size());
+}
+
+// The rows [begin, end) that one memtable of a load upserts and the keys [delete_begin, delete_end) that it deletes.
+struct PartialUpdateFlush {
+    int64_t begin;
+    int64_t end;
+    int64_t delete_begin;
+    int64_t delete_end;
+};
+
+// A row mode partial update that names the key and, unless |only_key|, v1, and that flushes once for each of |flushes|.
+static StatusOr<RowsetSharedPtr> create_partial_rowset_with_deletes(const TabletSharedPtr& tablet,
+                                                                    const std::vector<PartialUpdateFlush>& flushes,
+                                                                    bool only_key = false) {
+    std::vector<int32_t> column_indexes = only_key ? std::vector<int32_t>{0} : std::vector<int32_t>{0, 1};
+    std::shared_ptr<TabletSchema> partial_schema = TabletSchema::create(tablet->tablet_schema(), column_indexes);
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id = StorageEngine::instance()->next_rowset_id();
+    writer_context.tablet_id = tablet->tablet_id();
+    writer_context.tablet_schema_hash = tablet->schema_hash();
+    writer_context.partition_id = 0;
+    writer_context.rowset_path_prefix = tablet->schema_hash_path();
+    writer_context.rowset_state = COMMITTED;
+    writer_context.tablet_schema = partial_schema;
+    writer_context.referenced_column_ids = column_indexes;
+    writer_context.full_tablet_schema = tablet->tablet_schema();
+    writer_context.is_partial_update = true;
+    writer_context.partial_update_mode = PartialUpdateMode::ROW_MODE;
+    writer_context.version.first = 0;
+    writer_context.version.second = 0;
+    writer_context.segments_overlap = OVERLAPPING;
+    std::unique_ptr<RowsetWriter> writer;
+    RETURN_IF_ERROR(RowsetFactory::create_rowset_writer(writer_context, &writer));
+    for (const auto& flush : flushes) {
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(partial_schema), flush.end - flush.begin);
+        auto cols = chunk->columns();
+        for (int64_t key = flush.begin; key < flush.end; key++) {
+            cols[0]->as_mutable_ptr()->append_datum(Datum(key));
+            if (!only_key) {
+                cols[1]->as_mutable_ptr()->append_datum(Datum((int16_t)(key + 1000)));
+            }
+        }
+        Int64Column deletes;
+        for (int64_t key = flush.delete_begin; key < flush.delete_end; key++) {
+            deletes.append_datum(Datum(key));
+        }
+        RETURN_IF_ERROR(writer->flush_chunk_with_deletes(*chunk, deletes));
+    }
+    return writer->build();
+}
+
+// Every visible row as its key and the text of its other columns. A key that is visible twice is there twice.
+static StatusOr<std::multimap<int64_t, std::string>> read_rows(const TabletSharedPtr& tablet, int64_t version) {
+    Schema schema = ChunkHelper::convert_schema(tablet->thread_safe_get_tablet_schema());
+    TabletReader reader(tablet, Version(0, version), schema);
+    auto iter = create_tablet_iterator(reader, schema);
+    if (iter == nullptr) {
+        return Status::InternalError("fail to read the tablet");
+    }
+    std::multimap<int64_t, std::string> rows;
+    auto chunk = ChunkFactory::new_chunk(iter->schema(), 100);
+    while (true) {
+        auto st = iter->get_next(chunk.get());
+        if (st.is_end_of_file()) {
+            return rows;
+        }
+        RETURN_IF_ERROR(st);
+        const auto& cols = chunk->columns();
+        for (size_t i = 0; i < chunk->num_rows(); i++) {
+            std::string values;
+            for (size_t c = 1; c < cols.size(); c++) {
+                values += cols[c]->debug_item(i) + ",";
+            }
+            rows.emplace(cols[0]->get(i).get_int64(), values);
+        }
+        chunk->reset();
+    }
+}
+
+static std::string make_row(int64_t v1, int64_t v2) {
+    return std::to_string(v1) + "," + std::to_string(v2) + ",";
+}
+
+// The keys of every segment of a partial update are loaded before the first segment is applied, so the apply must not
+// release the keys of a segment it has not applied yet, whatever delete files lie between the segments.
+TEST_F(TabletUpdatesTest, partial_update_with_deletes_between_segments) {
+    _tablet = create_tablet(rand(), rand());
+    std::vector<int64_t> keys;
+    for (int64_t key = 0; key < 100; key++) {
+        keys.emplace_back(key);
+    }
+    ASSERT_OK(_tablet->rowset_commit(2, create_rowset(_tablet, keys)));
+    // Segment 0, delete file 0, segment 1, segment 2, delete file 1.
+    ASSIGN_OR_ABORT(auto rowset,
+                    create_partial_rowset_with_deletes(_tablet, {{0, 30, 90, 100}, {30, 60, 0, 0}, {60, 80, 0, 10}}));
+    ASSERT_EQ(3, rowset->num_segments());
+    ASSERT_EQ(2, rowset->num_delete_files());
+    ASSERT_OK(_tablet->rowset_commit(3, rowset));
+
+    std::multimap<int64_t, std::string> expected;
+    for (int64_t key = 10; key < 90; key++) {
+        expected.emplace(key, make_row(key < 80 ? key + 1000 : key % 100 + 1, key % 1000 + 2));
+    }
+    ASSIGN_OR_ABORT(auto actual, read_rows(_tablet, 3));
+    EXPECT_EQ(expected, actual);
+}
+
+// The first memtable only deletes and the next one upserts and deletes: the rowset is not delete-only, so the columns that
+// the load does not name keep their values.
+TEST_F(TabletUpdatesTest, partial_update_with_deletes_after_delete_only_flush) {
+    _tablet = create_tablet(rand(), rand());
+    std::vector<int64_t> keys;
+    for (int64_t key = 0; key < 100; key++) {
+        keys.emplace_back(key);
+    }
+    ASSERT_OK(_tablet->rowset_commit(2, create_rowset(_tablet, keys)));
+    ASSIGN_OR_ABORT(auto rowset, create_partial_rowset_with_deletes(_tablet, {{0, 0, 90, 100}, {0, 30, 80, 90}}));
+    ASSERT_EQ(1, rowset->num_segments());
+    ASSERT_EQ(2, rowset->num_delete_files());
+    ASSERT_TRUE(rowset->is_partial_update());
+    ASSERT_OK(_tablet->rowset_commit(3, rowset));
+
+    std::multimap<int64_t, std::string> expected;
+    for (int64_t key = 0; key < 80; key++) {
+        expected.emplace(key, make_row(key < 30 ? key + 1000 : key % 100 + 1, key % 1000 + 2));
+    }
+    ASSIGN_OR_ABORT(auto actual, read_rows(_tablet, 3));
+    EXPECT_EQ(expected, actual);
+}
+
+// A partial update of a row store table that names only the key columns has no value column to read from its segments.
+TEST_F(TabletUpdatesTest, column_with_row_partial_update_of_only_key) {
+    _tablet = create_tablet_column_with_row(rand(), rand(), false, TStorageType::COLUMN_WITH_ROW);
+    ASSERT_TRUE(_tablet->is_column_with_row_store());
+    std::vector<int64_t> keys;
+    for (int64_t key = 0; key < 60; key++) {
+        keys.emplace_back(key);
+    }
+    ASSIGN_OR_ABORT(auto full_rowset, create_rowset_column_with_row(_tablet, keys));
+    ASSERT_OK(_tablet->rowset_commit(2, full_rowset));
+    ASSIGN_OR_ABORT(auto before, read_rows(_tablet, 2));
+    ASSERT_EQ(60, before.size());
+
+    ASSIGN_OR_ABORT(auto rowset, create_partial_rowset_with_deletes(_tablet, {{0, 20, 0, 0}, {20, 40, 0, 0}}, true));
+    ASSERT_EQ(2, rowset->num_segments());
+    ASSERT_OK(_tablet->rowset_commit(3, rowset));
+    ASSIGN_OR_ABORT(auto after, read_rows(_tablet, 3));
+    EXPECT_EQ(before, after);
 }
 
 TEST_F(TabletUpdatesTest, test_partial_update_with_lsc) {
@@ -4873,21 +5199,36 @@ void TabletUpdatesTest::test_apply_breakpoint_check(bool enable_persistent_index
     }
     ASSERT_EQ(N, read_tablet(_tablet, rowsets.size() + 1));
 
-    SyncPoint::GetInstance()->EnableProcessing();
-    SyncPoint::GetInstance()->SetCallBack("TabletUpdates::_do_update", [&](void* arg) { sleep(10); });
-    // commit rowset
+    auto* sync = SyncPoint::GetInstance();
+    auto* updates = _tablet->updates();
+    CountDownLatch entered(1);
+    std::atomic<bool> observed_stop{false};
+    DeferOp cleanup([&] {
+        sync->ClearCallBack("TabletUpdates::_do_update");
+        sync->DisableProcessing();
+    });
+    sync->EnableProcessing();
+    sync->SetCallBack("TabletUpdates::_do_update", [&](void* arg) {
+        if (*static_cast<uint32_t*>(arg) != rowsets[0]->rowset_meta()->get_rowset_seg_id()) {
+            return;
+        }
+        // Hold the apply worker just before breakpoint_check(). The stop call sets its atomic
+        // flag before waiting for this worker to exit. Bound both waits even on failure.
+        entered.count_down();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!updates->is_apply_stop() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        observed_stop = updates->is_apply_stop();
+    });
     auto st = _tablet->rowset_commit(rowsets.size() + 2, rowsets[0]);
     ASSERT_TRUE(st.ok()) << st.to_string();
-    sleep(5);
-    // apply force quit
-    _tablet->updates()->stop_and_wait_apply_done();
-    // check breakpoint
-    ASSERT_FALSE(_tablet->updates()->breakpoint_check().ok());
-    ASSERT_TRUE(_tablet->updates()->is_apply_stop());
-    ASSERT_FALSE(_tablet->updates()->is_error());
-
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-    SyncPoint::GetInstance()->DisableProcessing();
+    ASSERT_TRUE(entered.wait_for(std::chrono::seconds(4)));
+    updates->stop_and_wait_apply_done();
+    ASSERT_TRUE(observed_stop.load());
+    ASSERT_FALSE(updates->breakpoint_check().ok());
+    ASSERT_TRUE(updates->is_apply_stop());
+    ASSERT_FALSE(updates->is_error());
 }
 
 TEST_F(TabletUpdatesTest, test_apply_breakpoint_check) {

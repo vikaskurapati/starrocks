@@ -81,6 +81,17 @@ products: [oss, enterprise, cloud, anywhere]
     Reason:
 ```
 
+Iceberg クエリの場合、`Planner` セクションの `ICEBERG.ScanMetrics` に、スキャンごとの以下のフィールドが表示されます。
+
+| フィールド | 説明 |
+|------------|------|
+| `ScannedDataManifests` | スキャンしたデータマニフェストの数。キャッシュにヒットしたマニフェストも含みます。 |
+| `CachedDataManifests` | FE のマニフェストエントリキャッシュから取得したデータマニフェストの数。 |
+| `CachedDataFileEntries` | これらのキャッシュ済みマニフェストに含まれる、ファイル単位のプルーニング前のデータファイルメタデータエントリ数。 |
+| `ResultDataFiles` | ファイル単位のプルーニング後にスキャン対象となったデータファイルの数。 |
+
+同じマニフェストやファイルを複数回スキャンする場合は、スキャンごとにカウントします。
+
 ### 実行概要メトリクス
 
 高レベルの実行統計：
@@ -187,6 +198,11 @@ PerTableScanStats
 | JoinRuntimeFilterInputRows | Join Runtime Filter への入力行数。 |
 | JoinRuntimeFilterOutputRows | Join Runtime Filter からの出力行数。 |
 | JoinRuntimeFilterTime | Join Runtime Filter に費やされた時間。 |
+| LowMemoryModeByMemoryUsage | クエリのメモリ使用量がスピルのしきい値に近づいたため、オペレーターが低メモリモードに入った回数。このメトリックとその他の `LowMemoryMode` メトリックは、スピルが有効で、かつこのモードに入った場合にのみ表示される。 |
+| LowMemoryModeByReservation | メモリ使用量が、メモリ上限からスピル用に予約されたメモリ（`LowMemoryModeReservedBytes` を参照）を差し引いた値を超えたため、オペレーターが低メモリモードに入った回数。 |
+| LowMemoryModeByReserveFailure | 次の入力のためのメモリを予約できなかったため、オペレーターが低メモリモードに入った回数。 |
+| LowMemoryModeByRevocableLimit | 回収可能なメモリが `spill_revocable_max_bytes` を超えたため、オペレーターが低メモリモードに入った回数。 |
+| LowMemoryModeReservedBytes | オペレーターが低メモリモードに入った時点で、その BE または CN 上のすべてのクエリがスピル用に予約していたメモリの合計。同じクエリのうち、まだデータを処理していないオペレーターの分は含まない。 |
 
 ### スキャンオペレーター
 
@@ -233,7 +249,7 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | Table | テーブル名。 |
 | TabletCount | タブレット数。 |
 | MorselsCount | モーセル数。lake のグループスキャンでは、ルートクリップタスクと生成された I/O 子タスクを含みます。 |
-| RangeClipTasks | 正常にオープンされた lake のグループルート範囲クリップタスク数。`DataSource` 配下に表示されます。検証済みルートごとに 1 回だけカウントし、行を返さないルートや物理行 ID 子タスクのみを生成するルートも含みます。子タスク、セグメントの読み取り、Reader の再オープンでは増加しません。 |
+| RangeClipTasks | 正常にオープンされた lake のグループルート範囲クリップタスク数。`DataSource` 配下に表示されます。検証済みルートごとに 1 回だけカウントし、行を返さないルートや物理行 ID 子タスクのみを生成するルートも含みます。子タスク、セグメントの読み取り、Reader の再オープンでは増加しません。v4.2.1 以降でサポートされています。 |
 | Predicates | 述語式。 |
 | PredicatesPartition | パーティションに適用される述語式。 |
 | SharedScan | `enable_shared_scan`セッション変数が有効かどうか。 |
@@ -253,7 +269,7 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | RuntimeFilterInputRows | ParquetリーダーのJoin Runtime Filter評価に入力された行数。 |
 | RuntimeFilterOutputRows | ParquetリーダーのJoin Runtime Filter評価を通過した行数。`RuntimeFilterInputRows` との差が大きいほど、Lazy列がマテリアライズされる前に多くの行がフィルタリングされたことを意味します。 |
 | ScanRangesPrunedByPartitionValue | identity パーティション値が述語または到着済みの Join Runtime Filter で除外されたため、読み取り前にスキップされた Scan Range の数。 |
-| ScanRangesPrunedByFileStats | Iceberg Manifest のファイルレベルの min/max 値から、述語または到着済みの Runtime Filter（Join または Top-N）を満たす行が存在しないと判断されたため、データファイルを開く前にスキップされた Scan Range の数。Parquet および ORC ファイルのみが対象です。 |
+| ScanRangesPrunedByFileStats | Iceberg Manifest のファイルレベルの min/max 値から、述語または到着済みの Runtime Filter（Join または Top-N）を満たす行が存在しないと判断されたため、データファイルを開く前にスキップされた Scan Range の数。Parquet および ORC ファイルのみが対象です。v4.2.1 以降でサポートされています。 |
 | PaimonFSAppIOCount | Paimonファイルシステムアダプターが受け取った有効な読み取り試行回数。順次読み取り、位置指定読み取り、非同期読み取りの合計です。 |
 | PaimonFSAppIOBytes | Paimonファイルシステムアダプター境界で正常に返された読み取りバイト数。 |
 | PaimonFSAppIOTime | Paimonファイルシステムアダプター境界での読み取りのエンドツーエンド時間。 |
@@ -304,11 +320,13 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | ShuffleBufferFlushRows | この早期送信で送信された行数。 |
 | ShuffleBufferReleasedChunks | 早期送信の後、残りのメモリが `exchange_sink_buffer_flush_threshold_bytes` の半分を超えていたために解放された Partial Chunk の数。 |
 | PeakSerializedChunkBytes | シリアライズ後（圧縮前）の Chunk サイズの最大値。 |
-| PeakRequestBytes | ネットワーク経由で送信された単一リクエストのサイズの最大値（圧縮される場合は圧縮後のサイズ）。`BytesSent / RequestSent` がリクエストの平均サイズです。パススルーデータは含まれません。 |
+| PeakRequestBytes | ネットワーク経由で送信された単一リクエストのサイズの最大値（圧縮される場合は圧縮後のサイズ）。`BytesSent / RequestSent` がリクエストの平均サイズです。パススルーデータは含まれません。v4.2.1 以降でサポートされています。 |
 | SinkBufferPeakMemoryUsage | Sink Buffer で送信待ちまたは送信中のリクエストが使用するメモリのピーク値。 |
 | SinkBufferMemoryLimit | Sink Buffer のメモリ上限。デフォルトは `sink_buffer_mem_limit_per_driver` × 宛先の数です。上限に達すると、リクエストが完了するまで Sink はデータの受け入れを停止します。 |
 | SinkBufferPeakInFlightRpcNum | 同時に実行中の RPC 数のピーク値。 |
 | SinkBufferPeakRequestNum | Sink Buffer で送信待ちまたは送信中のリクエスト数のピーク値。 |
+| PeakConnectionInFlightRpcNum | この Exchange が RPC を送信した時点で、その bRPC 接続上ですでに実行中だった RPC 数のピーク値。実行中の RPC は、このクエリのものか、他のクエリまたはロードのものです。`brpc_connection_type` が `single`（デフォルト）の場合、これらの RPC はこの送信と同じ接続を共有するため、送信を遅らせることがあります。`pooled` または `short` モードでは、各 RPC がそれぞれの接続を使用するため、この値は前に並んでいる RPC ではなく、宛先の負荷を示します。 |
+| PeakConnectionInFlightBytes | この Exchange が RPC を送信した時点で、その接続上ですでに実行中だった RPC（リクエストと attachment）の合計サイズのピーク値。`BytesSent / RequestSent` や `PeakRequestBytes` と比較すると、小さいリクエストがはるかに大きいリクエストの後ろで待たされたかどうかを判断できます。RPC はレスポンスを受け取るまで実行中と見なされるため、受信側に到達したもののバックプレッシャーによりレスポンスが保留されているデータも含まれます。`pooled` および `short` モードでの意味は `PeakConnectionInFlightRpcNum` と同じです。 |
 | CompressTime | 圧縮時間。 |
 | CompressedInputBytes | 実際に圧縮器へ入力されたシリアライズ済み（圧縮前）データのサイズ。アダプティブ圧縮戦略によってスキップされた chunk は含まれません。`CompressedInputBytes / CompressedBytes` が圧縮率であり、`SerializedBytes - CompressedInputBytes` が圧縮されなかったデータのサイズです。 |
 | CompressedBytes | 圧縮データのサイズ。実際に圧縮された chunk のみが対象です。 |
@@ -351,7 +369,10 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | `GetResultsTime` | 集計結果の抽出にかかった時間。 |
 | `HashTableSize` | ハッシュテーブルのサイズ。 |
 | `HashTableMemoryUsage` | ハッシュテーブルのメモリサイズ。 |
+| `HashTableHandOffCount` | `force_preaggregation` モードで、128 MB を超え集計効果が低いハッシュテーブルが、拡張せずに部分的に集計された結果を下流に送った回数。 |
+| `LimitedMemoryBudget` | 事前集計オペレーターが低メモリモードに入った後、各オペレーターのハッシュテーブルが使用できるメモリ。これを超えると、結果が下流に送られ、ハッシュテーブルが再構築される。 |
 | `InputRowCount` | 入力行数。 |
+| `AutoGrowChunkCount` | Autoモードにおいて、すべてのグループがハッシュテーブルに収まると推定され、ハッシュテーブルを拡張するために集計された Chunk の数。BE 設定項目 `streaming_agg_auto_grow_max_bytes` を参照してください。 |
 | `PassThroughRowCount` | Autoモードにおいて、集計率が低くストリーミングモードへ劣化した後にストリーミングモードで処理されたデータ行数。 |
 | `ResultAggAppendTime` | 集計結果列の追加にかかった時間。 |
 | `ResultGroupByAppendTime` | Group By列の追加にかかった時間。 |
@@ -492,6 +513,8 @@ AI カウンターは Profile の飽和加算を明示的に使用し、合計�
 | `LocalExchangePeakBufferChunkSize` | バッファ内のチャンクのピークサイズ。 |
 | `LocalExchangePeakBufferChunkRowNum` | バッファ内のチャンクあたりの行のピーク数。 |
 | `LocalExchangePeakBufferChunkBytes` | バッファ内のチャンクあたりのデータのピークサイズ。 |
+| `FileShuffleAssignedKeys` | このオペレーターが Sink ドライバーに割り当てたデータファイル（またはそのセグメント）の数。1 つのパーティションを複数の Sink ドライバーに分散して書き込む Iceberg V2 の UPDATE および MERGE INTO ステートメントにのみ適用されます。 |
+| `FileShuffleUnassignedRows` | 割り当て済みのデータファイルまたはセグメントが多すぎるため、代わりにハッシュ値で Sink ドライバーに振り分けられた更新行または削除行の数。 |
 
 ### OlapTableSink Operator
 

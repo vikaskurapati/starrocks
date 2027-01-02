@@ -1,6 +1,6 @@
 -- name: test_iceberg_v2
 
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true","aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 
 -- Currently only flink can write iceberg equality delete file. The table in the case was created in advance and some test data was inserted using flink. If you want test more cases, you could contact stephen5217@163.com
 
@@ -84,6 +84,21 @@ with cte1 as (
     )
 select cte1.k1, cte2.k1, cte1.l_k2, cte2.r_k2 from cte1 left join cte2 on cte1.k1 = cte2.k1 order by cte1.k1 desc;
 
+-- every reference of an inlined CTE must read all the files
+set cbo_cte_reuse = false;
+
+with m as (select k1 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_unpartitioned_table)
+select 'ref1' as k, count(k1) as n from m
+union all select 'ref2', count(k1) from m
+union all select 'ref3', count(k1) from m
+order by k;
+
+-- `<=>` adds no IS NOT NULL predicate, which would tell the scans of the two references apart
+with m as (select k1, k2 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_unpartitioned_table)
+select a.k1, a.k2, b.k2 from m a join m b on a.k1 <=> b.k1 order by a.k1;
+
+set cbo_cte_reuse = true;
+
 -- partitioned table with parquet (eq-delete && pos-delete)
 /*
 CREATE TABLE `hive_catalog`.`iceberg_ci_db`.`iceberg_v2_parquet_partitioned_table` (
@@ -109,7 +124,7 @@ select count(*) from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_
 select k1,k3 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_partitioned_table group by k1,k3 having count(1) > 1;
 
 function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[1, INT, true] | [2, VARCHAR(1073741824), true] | [3, VARCHAR(1073741824), true]')
-function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[15: k1, INT, true] | [16: k2, VARCHAR(1073741824), true] | [17: k3, VARCHAR(1073741824), true]')
-function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[6: k1, INT, true] | [7: k2, VARCHAR(1073741824), true] | [8: k3, VARCHAR(1073741824), true]')
+function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[17: k1, INT, true] | [18: k2, VARCHAR(1073741824), true] | [19: k3, VARCHAR(1073741824), true]')
+function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[7: k1, INT, true] | [8: k2, VARCHAR(1073741824), true] | [9: k3, VARCHAR(1073741824), true]')
 
 drop catalog iceberg_sql_test_${uuid0};

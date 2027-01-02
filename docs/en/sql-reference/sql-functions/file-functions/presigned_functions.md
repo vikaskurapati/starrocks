@@ -12,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 Generate presigned HTTP GET URLs for objects in object storage, allowing clients such as model services to download objects during the validity period without providing an access key (AK) or secret key (SK).
 
+These functions are supported from v4.2.1 onwards.
+
 Currently, only S3-compatible object storage, such as OSS, is supported.
 
 | Function | Input | Return type |
@@ -50,7 +52,7 @@ FILE get_presigned_file(VARCHAR storage_volume, FILE file_expr [, BIGINT expirat
 
 Returns a new FILE with only its `uri` replaced by the presigned URL. All other fields remain unchanged. If `uri` is NULL, an empty string, or an HTTP/HTTPS URL, returns the FILE unchanged.
 
-To pass a private image or video to `ai_complete` or `ai_embed`, use `get_presigned_file`. The model service reads the object using the full signed URL. Passing the `VARCHAR` from `get_presigned_url` directly to `ai_embed` embeds the URL text. See [Embed a video from object storage](../ai-functions/ai_functions.mdx#video-embedding).
+To pass a private image or video to `ai_complete` or `ai_embed`, use `get_presigned_file`. The model service reads the object using the full signed URL. Passing the `VARCHAR` from `get_presigned_url` directly to `ai_embed` embeds the URL text. See [Embed a video from object storage](../ai-functions/ai_functions.mdx#embed-a-video-from-object-storage).
 
 ## Examples
 

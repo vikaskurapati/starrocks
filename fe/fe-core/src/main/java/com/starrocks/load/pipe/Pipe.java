@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
@@ -28,6 +29,11 @@ import com.starrocks.common.util.TimeUtils;
 import com.starrocks.persist.AlterPipeLog;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.image.ProtoDateTimes;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.PipeLoadStatusPB;
+import com.starrocks.persist.proto.PipePB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.PipeAnalyzer;
 import com.starrocks.sql.ast.pipe.CreatePipeStmt;
@@ -86,6 +92,9 @@ public class Pipe implements GsonPostProcessable {
 
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private ErrorInfo lastErrorInfo = new ErrorInfo();
+    // Not persisted. Image load and ALTER replay set it from the stored batch_size string, and
+    // applying a valid batch_size clears it, so every FE shows the same message.
+    private transient String ignoredBatchSizeError;
     private int pollIntervalSecond = Config.pipe_default_poll_interval_s;
     // The loading loop of a file pipe; null for other types.
     private transient FilePipeRunner fileRunner;
@@ -168,6 +177,19 @@ public class Pipe implements GsonPostProcessable {
     }
 
     public void processProperties(Map<String, String> properties) {
+        applyProperties(properties, false);
+    }
+
+    /**
+     * Image load and ALTER PIPE replay. An older FE may have stored a batch_size that no longer
+     * parses, such as one that overflows a long. It is ignored with an error instead of failing
+     * startup.
+     */
+    void replayProperties(Map<String, String> properties) {
+        applyProperties(properties, true);
+    }
+
+    private void applyProperties(Map<String, String> properties, boolean replay) {
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey().toLowerCase();
             String value = entry.getValue();
@@ -181,7 +203,7 @@ public class Pipe implements GsonPostProcessable {
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_SIZE: {
-                    pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+                    applyBatchSize(value, replay);
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_FILES: {
@@ -206,6 +228,25 @@ public class Pipe implements GsonPostProcessable {
             if (this.properties != properties) {
                 this.properties.put(key, value);
             }
+        }
+    }
+
+    private void applyBatchSize(String value, boolean replay) {
+        if (!replay) {
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+            ignoredBatchSizeError = null;
+            return;
+        }
+        try {
+            pipeSource.setBatchSize(ParseUtil.analyzeDataVolume(value));
+            ignoredBatchSizeError = null;
+        } catch (AnalysisException e) {
+            // The raw string stays in the properties; only the effective batch size falls back.
+            pipeSource.setBatchSize(DEFAULT_BATCH_SIZE);
+            ignoredBatchSizeError = String.format(
+                    "batch_size '%s' is ignored and the default 1GB is used: %s. Fix it with ALTER PIPE",
+                    value, e.getMessage());
+            LOG.error("pipe {}: {}", name, ignoredBatchSizeError);
         }
     }
 
@@ -330,6 +371,27 @@ public class Pipe implements GsonPostProcessable {
     }
 
     /**
+     * The LAST_ERROR column of SHOW PIPES and information_schema.pipes. An ignored batch_size
+     * comes first and the latest runtime error follows it, so neither hides the other.
+     */
+    public String getLastErrorJson() {
+        String ignored = ignoredBatchSizeError;
+        if (ignored == null) {
+            return lastErrorInfo.toJson();
+        }
+        ErrorInfo shown = new ErrorInfo();
+        shown.errorMessage = StringUtils.isEmpty(lastErrorInfo.errorMessage)
+                ? ignored
+                : ignored + "; " + lastErrorInfo.errorMessage;
+        shown.errorTime = lastErrorInfo.errorTime;
+        return shown.toJson();
+    }
+
+    String getIgnoredBatchSizeError() {
+        return ignoredBatchSizeError;
+    }
+
+    /**
      * Unix timestamp in seconds
      */
     public long getCreatedTime() {
@@ -373,8 +435,10 @@ public class Pipe implements GsonPostProcessable {
         this.fileRunner = type == Type.FILE ? new FilePipeRunner(this) : null;
         this.lock = new ReentrantReadWriteLock();
         this.lastErrorInfo = new ErrorInfo();
+        // Not persisted, and Gson skips its initializer; a stored poll_interval overrides it below.
+        this.pollIntervalSecond = Config.pipe_default_poll_interval_s;
         pipeSource.initPipeId(id);
-        processProperties(this.properties);
+        replayProperties(this.properties);
     }
 
     public String toJson() {
@@ -442,6 +506,33 @@ public class Pipe implements GsonPostProcessable {
             status.lastLoadedTime = this.lastLoadedTime;
             return status;
         }
+
+        public PipeLoadStatusPB toProto() {
+            PipeLoadStatusPB.Builder builder = PipeLoadStatusPB.newBuilder()
+                    .setLoadedFiles(loadedFiles).setLoadedBytes(loadedBytes).setLoadingFiles(loadingFiles);
+            if (lastLoadedTime != null) {
+                builder.setLastLoadedTime(ProtoDateTimes.toEpochSecond(lastLoadedTime));
+            }
+            return builder.build();
+        }
+
+        public static LoadStatus fromProto(PipeLoadStatusPB pb) throws IOException {
+            LoadStatus status = new LoadStatus();
+            if (pb.hasLoadedFiles()) {
+                status.loadedFiles = pb.getLoadedFiles();
+            }
+            if (pb.hasLoadedBytes()) {
+                status.loadedBytes = pb.getLoadedBytes();
+            }
+            if (pb.hasLoadingFiles()) {
+                status.loadingFiles = pb.getLoadingFiles();
+            }
+            if (pb.hasLastLoadedTime()) {
+                status.lastLoadedTime = ProtoDateTimes.fromEpochSecond(pb.getLastLoadedTime());
+            }
+            status.gsonPostProcess();
+            return status;
+        }
     }
 
     /**
@@ -479,4 +570,88 @@ public class Pipe implements GsonPostProcessable {
         KAFKA,
     }
 
+    private Pipe(PipePB pb, Type restoredType) throws IOException {
+        Preconditions.checkArgument(pb.hasId() && !pb.getName().isEmpty() && pb.hasPipeSource() && pb.hasTargetTable(),
+                "missing ID, name, source or target table for image pipe %s", pb.getName());
+        name = pb.getName();
+        id = PipeId.fromProto(pb.getId());
+        type = restoredType;
+        state = State.RUNNING;
+        properties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        taskExecutionVariables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        if (pb.hasState()) {
+            state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), State.class, State.ERROR);
+        }
+        if (pb.hasOriginSql()) {
+            originSql = pb.getOriginSql();
+        }
+        pipeSource = FilePipeSource.fromProto(pb.getPipeSource());
+        targetTable = TableName.fromProto(pb.getTargetTable());
+        if (pb.hasProperties()) {
+            properties.putAll(pb.getProperties().getValuesMap());
+        }
+        if (pb.hasCreatedTime()) {
+            createdTime = pb.getCreatedTime();
+        }
+        if (pb.hasLoadStatus()) {
+            loadStatus = LoadStatus.fromProto(pb.getLoadStatus());
+        }
+        if (pb.hasTaskExecutionVariables()) {
+            taskExecutionVariables.putAll(pb.getTaskExecutionVariables().getValuesMap());
+        }
+        try {
+            gsonPostProcess();
+        } catch (RuntimeException e) {
+            LOG.warn("Invalid properties in image for pipe {}, suspending it", name, e);
+            state = State.SUSPEND;
+        }
+    }
+
+    public PipePB toProto() {
+        PipePB.Builder builder = PipePB.newBuilder().setCreatedTime(createdTime);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (id != null) {
+            builder.setId(id.toProto());
+        }
+        if (type != null) {
+            builder.setType(ProtoEnums.toProto(type, PipePB.Type.class));
+        }
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, PipePB.State.class));
+        }
+        if (originSql != null) {
+            builder.setOriginSql(originSql);
+        }
+        if (pipeSource != null) {
+            builder.setPipeSource(pipeSource.toProto());
+        }
+        if (targetTable != null) {
+            builder.setTargetTable(targetTable.toProto());
+        }
+        if (properties != null) {
+            builder.setProperties(ProtoMaps.toStringMapProto(properties));
+        }
+        if (loadStatus != null) {
+            builder.setLoadStatus(loadStatus.toProto());
+        }
+        if (taskExecutionVariables != null) {
+            builder.setTaskExecutionVariables(ProtoMaps.toStringMapProto(taskExecutionVariables));
+        }
+        return builder.build();
+    }
+
+    public static Pipe fromProto(PipePB pb) {
+        Type type = pb.hasType() ? ProtoEnums.fromProto(pb.getType(), pb.getTypeValue(), Type.class, null) : Type.FILE;
+        if (type == null) {
+            Preconditions.checkArgument(pb.getType() == PipePB.Type.UNRECOGNIZED, "unspecified image pipe type");
+            return null;
+        }
+        try {
+            return new Pipe(pb, type);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("invalid Pipe metadata", e);
+        }
+    }
 }

@@ -14,21 +14,25 @@
 
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 
+#include <map>
+#include <optional>
+
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "common/logging.h"
 #include "connector/common/partition_chunk_writer_memory_manager.h"
+#include "connector/iceberg/iceberg_utils.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks::connector {
 
 IcebergRowDeltaSink::IcebergRowDeltaSink(std::unique_ptr<ConnectorSink> delete_sink,
-                                         std::unique_ptr<ConnectorSink> data_sink, int32_t op_code_index,
+                                         std::unique_ptr<ConnectorSink> data_sink, int32_t op_code_slot_id,
                                          RuntimeState* state)
         : PartitionedConnectorChunkSink({}, {}, std::make_unique<NopPartitionChunkWriterFactory>(), state, true),
           _delete_sink(std::move(delete_sink)),
           _data_sink(std::move(data_sink)),
-          _op_code_index(op_code_index) {}
+          _op_code_slot_id(op_code_slot_id) {}
 
 IcebergRowDeltaSinkProvider::IcebergRowDeltaSinkProvider(std::shared_ptr<IcebergRowDeltaSinkContext> ctx)
         : _ctx(std::move(ctx)) {}
@@ -40,6 +44,7 @@ Status IcebergRowDeltaSink::init(formats::AsyncFlushStreamPoller* poller, Runtim
     DCHECK(sink_mem_mgr != nullptr);
     init_profile();
     RETURN_IF_ERROR(ColumnEvaluator::init(_partition_column_evaluators));
+    RETURN_IF_ERROR(ColumnEvaluator::init(_split_partition_evaluators));
     RETURN_IF_ERROR(_partition_chunk_writer_factory->init());
 
     RETURN_IF_ERROR(_delete_sink->init(poller, _profile, sink_mem_mgr));
@@ -78,27 +83,95 @@ void IcebergRowDeltaSink::rollback() {
 // structurally identical to what the pipeline would produce for a standalone
 // DELETE or INSERT operation — same slot_ids, same column order, same types.
 static ChunkPtr filter_chunk_by_rows(const ChunkPtr& chunk, const std::vector<uint32_t>& row_indices) {
-    ChunkPtr filtered = chunk->clone_empty();
+    ChunkPtr filtered = chunk->clone_empty(row_indices.size());
     filtered->append_selective(*chunk, row_indices.data(), 0, row_indices.size());
     return filtered;
 }
 
+void IcebergRowDeltaSink::set_partitioning(std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators,
+                                           std::vector<std::string> transform_exprs) {
+    DCHECK_EQ(partition_evaluators.size(), transform_exprs.size());
+    _split_partition_evaluators = std::move(partition_evaluators);
+    _split_transform_exprs = std::move(transform_exprs);
+}
+
 Status IcebergRowDeltaSink::add(const ChunkPtr& chunk) {
-    int num_rows = chunk->num_rows();
+    const size_t num_rows = chunk->num_rows();
     if (num_rows == 0) {
         return Status::OK();
     }
+    if (_split_partition_evaluators.empty()) {
+        return route_rows(chunk);
+    }
+
+    Columns partition_columns;
+    partition_columns.reserve(_split_partition_evaluators.size());
+    for (auto& evaluator : _split_partition_evaluators) {
+        ASSIGN_OR_RETURN(auto column, evaluator->evaluate(chunk.get()));
+        partition_columns.push_back(std::move(column));
+    }
+
+    auto same_partition = [&partition_columns](size_t lhs, size_t rhs) {
+        for (const auto& column : partition_columns) {
+            // a constant column has only its row 0 to compare
+            if (!column->is_constant() && column->equals(lhs, *column, rhs) != Column::EQUALS_TRUE) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Fast path: all rows in row 0's partition. A chunk with extra data, which would override the partition of the
+    // sub-sinks, takes the copying path, which drops it.
+    bool single_partition = !chunk->has_extra_data();
+    for (size_t i = 1; single_partition && i < num_rows; ++i) {
+        single_partition = same_partition(i, 0);
+    }
+    if (single_partition) {
+        return route_rows(chunk);
+    }
+
+    // group as the sub-sinks name a partition, as KeyPartitionExchanger does: transform-aware, NULL apart from the
+    // string "null"
+    std::map<std::vector<std::optional<std::string>>, std::vector<uint32_t>> rows_by_partition;
+    std::vector<uint32_t>* partition_rows = nullptr;
+    for (size_t i = 0; i < num_rows; ++i) {
+        // the rows of a data file mostly come in runs: format the partition values once per run
+        if (partition_rows != nullptr && same_partition(i, i - 1)) {
+            partition_rows->push_back(static_cast<uint32_t>(i));
+            continue;
+        }
+        std::vector<std::optional<std::string>> partition_key;
+        partition_key.reserve(partition_columns.size());
+        for (size_t j = 0; j < partition_columns.size(); ++j) {
+            int8_t is_null = 0;
+            ASSIGN_OR_RETURN(auto value, IcebergUtils::iceberg_column_value(_split_partition_evaluators[j]->type(),
+                                                                            partition_columns[j], i,
+                                                                            _split_transform_exprs[j], is_null));
+            partition_key.emplace_back(is_null ? std::nullopt : std::make_optional(std::move(value)));
+        }
+        partition_rows = &rows_by_partition[std::move(partition_key)];
+        partition_rows->push_back(static_cast<uint32_t>(i));
+    }
+    for (const auto& [partition_key, rows] : rows_by_partition) {
+        RETURN_IF_ERROR(route_rows(filter_chunk_by_rows(chunk, rows)));
+    }
+    return Status::OK();
+}
+
+Status IcebergRowDeltaSink::route_rows(const ChunkPtr& chunk) {
+    int num_rows = chunk->num_rows();
 
     // The sub-sinks do not count loaded rows, so each statement row is counted once here.
     // An update row writes both a delete row and a data row but counts as one affected row.
-    if (_op_code_index < 0) {
+    if (_op_code_slot_id < 0) {
         RETURN_IF_ERROR(_delete_sink->add(chunk));
         RETURN_IF_ERROR(_data_sink->add(chunk));
         _state->update_num_rows_load_sink(num_rows);
         return Status::OK();
     }
 
-    auto op_code_column = chunk->get_column_by_index(_op_code_index);
+    auto op_code_column = chunk->get_column_by_slot_id(_op_code_slot_id);
     const auto* op_codes = ColumnHelper::get_data_column(op_code_column.get());
     const auto* op_code_data = down_cast<const FixedLengthColumn<int8_t>*>(op_codes)->get_data().data();
 
@@ -178,8 +251,13 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergRowDeltaSinkProvider::create_sin
     IcebergChunkSinkProvider data_provider(ctx->data_sink_ctx);
     ASSIGN_OR_RETURN(auto data_sink, data_provider.create_sink(driver_id));
 
-    auto sink = std::make_unique<IcebergRowDeltaSink>(std::move(delete_sink), std::move(data_sink), ctx->op_code_index,
-                                                      runtime_state);
+    auto sink = std::make_unique<IcebergRowDeltaSink>(std::move(delete_sink), std::move(data_sink),
+                                                      ctx->op_code_slot_id, runtime_state);
+    // Rows shuffled by partition come with one partition per chunk
+    if (ctx->shuffled_by_file && !ctx->data_sink_ctx->partition_evaluators.empty()) {
+        sink->set_partitioning(ColumnEvaluator::clone(ctx->data_sink_ctx->partition_evaluators),
+                               ctx->data_sink_ctx->transform_exprs);
+    }
     return sink;
 }
 

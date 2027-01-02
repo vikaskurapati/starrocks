@@ -14,6 +14,7 @@
 
 package com.starrocks.planner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 import com.starrocks.catalog.DeltaLakeTable;
@@ -25,9 +26,11 @@ import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfoDefaultSource;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFilesSampleStrategy;
+import com.starrocks.connector.StatisticsScanCaps;
 import com.starrocks.connector.delta.DeltaConnectorScanRangeSource;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
@@ -99,6 +102,9 @@ public class DeltaLakeScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (maxScanRangeLength == 0) {
             return scanRangeSource.getAllOutputs();
         }
@@ -113,6 +119,11 @@ public class DeltaLakeScanNode extends ScanNode {
     @Override
     public void setReachLimit() {
         reachLimit = true;
+    }
+
+    @Override
+    public boolean isReachLimit() {
+        return reachLimit;
     }
 
     @Override
@@ -133,9 +144,7 @@ public class DeltaLakeScanNode extends ScanNode {
         DeltaUtils.checkProtocolAndMetadata(snapshot.getProtocol(), snapshot.getMetadata());
         long snapshotId = snapshot.getVersion();
 
-        GetRemoteFilesParams params =
-                GetRemoteFilesParams.newBuilder().setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
-                        .setPredicate(predicate).setFieldNames(fieldNames).build();
+        GetRemoteFilesParams params = buildGetRemoteFilesParams(snapshotId, ConnectContext.get());
         RemoteFileInfoSource remoteFileInfoSource = null;
         if (enableIncrementalScanRanges) {
             remoteFileInfoSource = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFilesAsync(deltaLakeTable, params);
@@ -143,7 +152,19 @@ public class DeltaLakeScanNode extends ScanNode {
             remoteFileInfoSource = new RemoteFileInfoDefaultSource(
                     GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFiles(deltaLakeTable, params));
         }
-        scanRangeSource = new DeltaConnectorScanRangeSource(deltaLakeTable, remoteFileInfoSource, partitionIdGenerator);
+        scanRangeSource = new DeltaConnectorScanRangeSource(
+                deltaLakeTable, remoteFileInfoSource, partitionIdGenerator, desc);
+    }
+
+    // Bounded-cost statistics-scan budgets are honored only inside a statistics-collection context, so a plain
+    // SELECT can never be capped (see StatisticsScanCaps).
+    @VisibleForTesting
+    GetRemoteFilesParams buildGetRemoteFilesParams(long snapshotId, ConnectContext connectContext) {
+        GetRemoteFilesParams.Builder builder =
+                GetRemoteFilesParams.newBuilder().setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
+                        .setPredicate(predicate).setFieldNames(fieldNames);
+        StatisticsScanCaps.apply(builder, connectContext);
+        return builder.build();
     }
 
     @Override
@@ -226,6 +247,9 @@ public class DeltaLakeScanNode extends ScanNode {
 
         if (deltaLakeTable != null) {
             msg.hdfs_scan_node.setTable_name(deltaLakeTable.getName());
+        }
+        if (scanRangeSource != null) {
+            msg.hdfs_scan_node.setExtended_slot_ids(scanRangeSource.getExtendedColumnSlotIds());
         }
 
         HdfsScanNode.setScanOptimizeOptionToThrift(tHdfsScanNode, this);

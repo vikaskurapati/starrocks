@@ -106,6 +106,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalTreeAnchorOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -260,6 +261,26 @@ public class MvUtils {
                     && !Strings.isNullOrEmpty(((LogicalMysqlScanOperator) scanOperator).getTemporalClause());
         }
         return root.getInputs().stream().anyMatch(MvUtils::containsTimeTravelScan);
+    }
+
+    // Whether the plan computes an approx_* vector function, the functions an ANN search orders by.
+    public static boolean containsApproxVectorFunction(OptExpression root) {
+        Operator op = root.getOp();
+        List<ScalarOperator> exprs = new ArrayList<>();
+        if (op instanceof LogicalProjectOperator project) {
+            exprs.addAll(project.getColumnRefMap().values());
+        }
+        if (op.getProjection() != null) {
+            exprs.addAll(op.getProjection().getColumnRefMap().values());
+        }
+        return exprs.stream().anyMatch(MvUtils::isApproxVectorCall)
+                || root.getInputs().stream().anyMatch(MvUtils::containsApproxVectorFunction);
+    }
+
+    private static boolean isApproxVectorCall(ScalarOperator expr) {
+        return (expr instanceof CallOperator call
+                && FunctionSet.VECTOR_COMPUTE_FUNCTIONS.contains(call.getFnName().toLowerCase()))
+                || expr.getChildren().stream().anyMatch(MvUtils::isApproxVectorCall);
     }
 
     public static List<MaterializedView> collectMaterializedViews(OptExpression optExpression) {
@@ -833,7 +854,7 @@ public class MvUtils {
         // do not change original predicate, clone it here
         ScalarOperator cloned = predicate.clone();
         ScalarOperatorRewriter rewrite = new ScalarOperatorRewriter();
-        return rewrite.rewrite(cloned, ScalarOperatorRewriter.DEFAULT_REWRITE_SCAN_PREDICATE_RULES);
+        return rewrite.rewrite(cloned, ScalarOperatorRewriter.MV_CANONIZE_PREDICATE_RULES);
     }
 
     /**
@@ -1337,23 +1358,30 @@ public class MvUtils {
                         .entrySet()
                         .stream()
                         .collect(Collectors.toMap(e -> (ColumnRefOperator) e.getValue(), e -> e.getKey()));
-                if (inlineViewOp.getProjection() != null) {
-                    // if inline view's projection is not null, also need to rewrite inline view's projection
-                    reverseColumnRefMap = Utils.mergeWithProject(reverseColumnRefMap, inlineViewOp.getProjection());
-                }
                 ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(reverseColumnRefMap);
 
                 Operator.Builder builder = OperatorBuilderFactory.build(inlineViewOp);
                 builder.withOperator(inlineViewOp);
+                Projection inlineProjection = inlineViewOp.getProjection();
+                if (inlineProjection != null) {
+                    builder.setProjection(null);
+                }
+                OptExpression newInlineViewPlan = OptExpression.create(builder.build(), inlineViewPlan.getInputs());
+                if (inlineProjection != null) {
+                    newInlineViewPlan = OptExpression.create(
+                            new LogicalProjectOperator(inlineProjection.getColumnRefMap()), newInlineViewPlan);
+                }
                 if (viewScanOperator.getPredicate() != null) {
-                    // If viewScanOperator contains predicate, we need to rewrite them, otherwise predicate will be
-                    // lost.
+                    // Keep the view predicate as a Filter between the view's output and the caller's projection.
+                    // Existing pushdown and pruning rules then preserve its dependencies for any inline root.
+                    // The root of the inlined plan keeps any predicate of its own (the view's WHERE or HAVING),
+                    // so both hold.
                     ScalarOperator rewrittenPredicate = rewriter.rewrite(viewScanOperator.getPredicate());
-                    builder.setPredicate(rewrittenPredicate);
+                    newInlineViewPlan = OptExpression.create(
+                            new LogicalFilterOperator(rewrittenPredicate), newInlineViewPlan);
                 }
                 // rewrite projection
                 if (viewScanOperator.getProjection() != null) {
-                    // merge inline view's projection with view scan's projection
                     Map<ColumnRefOperator, ScalarOperator> newColumnRefMap = Maps.newHashMap();
                     viewScanOperator
                             .getProjection().getColumnRefMap()
@@ -1361,11 +1389,15 @@ public class MvUtils {
                             .stream()
                             .map(e -> Maps.immutableEntry(e.getKey(), rewriter.rewrite(e.getValue())))
                             .forEach(e -> newColumnRefMap.put(e.getKey(), e.getValue()));
-                    builder.setProjection(new Projection(newColumnRefMap));
+                    newInlineViewPlan = OptExpression.create(
+                            new LogicalProjectOperator(newColumnRefMap), newInlineViewPlan);
                 }
-                Operator newInlineViewPlanOp = builder.build();
-                parent.setChild(index, OptExpression.create(newInlineViewPlanOp, inlineViewPlan.getInputs()));
+                // The cloned plan has no logical property, and deriving from an ancestor that already has one
+                // stops there, so derive it before attaching.
+                deriveLogicalProperty(newInlineViewPlan);
+                parent.setChild(index, newInlineViewPlan);
             } else {
+                deriveLogicalProperty(inlineViewPlan);
                 parent.setChild(index, inlineViewPlan);
             }
             return;
@@ -1743,6 +1775,13 @@ public class MvUtils {
     }
 
     /**
+     * The null partition is the min value in a range partition cell and a NULL literal in a list partition cell.
+     */
+    public static boolean isNullPartitionValue(LiteralExpr literalExpr) {
+        return literalExpr.isMinValue() || literalExpr.isConstantNull();
+    }
+
+    /**
      * Convert partition keys to IN predicate when range partitions are all singleton.
      */
     public static ScalarOperator convertPartitionKeysToInPredicate(
@@ -1754,13 +1793,17 @@ public class MvUtils {
             boolean isContainNull = false;
             for (PartitionKey key : partitionRanges) {
                 LiteralExpr literalExpr = key.getKeys().get(0);
-                if (literalExpr.isMinValue()) {
+                if (isNullPartitionValue(literalExpr)) {
                     isContainNull = true;
                 } else {
                     predicates.add(convertLiteralToConstantOperator(partitionColRef, literalExpr));
                 }
             }
             if (isContainNull) {
+                // an empty value list converts to TRUE, which would match every row
+                if (predicates.isEmpty()) {
+                    return new IsNullPredicateOperator(partitionColRef);
+                }
                 ScalarOperator inPredicate = MvUtils.convertToInPredicate(partitionColRef, predicates);
                 return Utils.compoundOr(inPredicate, new IsNullPredicateOperator(partitionColRef));
             } else {
@@ -1774,7 +1817,7 @@ public class MvUtils {
                 for (int i = 0; i < literalExprs.size(); i++) {
                     ScalarOperator partitionColRef = partitionColRefs.get(i);
                     LiteralExpr literalExpr = literalExprs.get(i);
-                    if (literalExpr.isMinValue()) {
+                    if (isNullPartitionValue(literalExpr)) {
                         // add is null to represent min value
                         subPredicates.add(new IsNullPredicateOperator(partitionColRef));
                     } else {

@@ -42,6 +42,7 @@ import com.starrocks.metric.IMaterializedViewMetricsEntity;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.QueryDetail;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.ExecuteOption;
 import com.starrocks.scheduler.MvTaskRunContext;
@@ -53,6 +54,7 @@ import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.scheduler.mv.MVRefreshExecutor;
+import com.starrocks.scheduler.mv.MVRefreshPinState;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.mv.pct.PCTPredicateBuilder;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
@@ -341,10 +343,9 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         ctx.setTvrStagingOwner(owner);
         try {
             try (Timer ignored = Tracers.watchScope("MVRefreshMaterializedView")) {
-                MaterializedView.AsyncRefreshContext mvRefreshContext =
-                        mv.getRefreshScheme().getAsyncRefreshContext();
                 logger.info("staged tvr delta map: {}", stagedTvrDeltaMap);
-                mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap);
+                MVRefreshPinState.updateTempTvrState(mv, mvRefreshContext ->
+                        mvRefreshContext.replaceTempBaseTableInfoTvrDeltaMap(owner, stagedTvrDeltaMap));
                 executor.executePlan(execPlan, insertStmt);
             }
 
@@ -682,12 +683,16 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
                 .setQuerySource(QueryDetail.QuerySource.MV.name())
                 .setCNGroup(ctx.getCurrentComputeResourceName());
 
-        // Scope enable_ivm_refresh to this method so it doesn't leak into the Hybrid
+        // Scope these variables to this method so they don't leak into the Hybrid
         // -> PCT fallback (#73004) or the caller's session after EXPLAIN REFRESH.
         boolean prevIvmEnabled = ctx.getSessionVariable().isEnableIVMRefresh();
         String prevTvrTargetMvId = ctx.getSessionVariable().getTvrTargetMvId();
+        boolean prevAdaptiveLoadSpillMerge = ctx.getSessionVariable().isEnableAdaptiveLoadSpillMerge();
         ctx.getSessionVariable().setEnableIVMRefresh(true);
         ctx.getSessionVariable().setTvrTargetMvid(GsonUtils.GSON.toJson(mv.getMvId()));
+        if (!isMVPropertyContains(SessionVariable.ENABLE_ADAPTIVE_LOAD_SPILL_MERGE)) {
+            ctx.getSessionVariable().setEnableAdaptiveLoadSpillMerge(true);
+        }
         try {
             final Set<Table> baseTables = snapshotBaseTables.values()
                     .stream()
@@ -729,6 +734,7 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         } finally {
             ctx.getSessionVariable().setEnableIVMRefresh(prevIvmEnabled);
             ctx.getSessionVariable().setTvrTargetMvid(prevTvrTargetMvId);
+            ctx.getSessionVariable().setEnableAdaptiveLoadSpillMerge(prevAdaptiveLoadSpillMerge);
         }
     }
 

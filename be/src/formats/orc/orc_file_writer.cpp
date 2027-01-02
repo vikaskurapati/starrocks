@@ -263,7 +263,9 @@ Status ORCFileWriter::_write_string(orc::ColumnVectorBatch& orc_column, const Co
 
     for (size_t i = 0; i < column_size; ++i) {
         auto slice = data_col->get_slice(i);
-        string_orc_column.data[i] = const_cast<char*>(slice.get_data());
+        // The bytes buffer is unallocated when every value is empty. The ORC writer skips a null pointer when it updates
+        // the min/max statistics, so `''` would be missing from them and `col = ''` would prune the stripe.
+        string_orc_column.data[i] = const_cast<char*>(slice.get_data() == nullptr ? "" : slice.get_data());
         string_orc_column.length[i] = slice.get_size();
     }
 
@@ -498,9 +500,11 @@ Status ORCFileWriterFactory::init() {
 }
 
 StatusOr<WriterAndStream> ORCFileWriterFactory::create(const string& path) const {
-    ASSIGN_OR_RETURN(auto file,
-                     _fs->new_writable_file(
-                             WritableFileOptions{.direct_write = true, .content_type = http::ContentType::ORC}, path));
+    auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
+    ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
+                                                                           .mode = mode,
+                                                                           .content_type = http::ContentType::ORC},
+                                                       path));
     auto rollback_action = [fs = _fs, path = path]() {
         WARN_IF_ERROR(ignore_not_found(fs->delete_file(path)), "fail to delete file");
     };

@@ -26,6 +26,7 @@
 
 namespace starrocks {
 
+class ExprContext;
 class RuntimeState;
 class RuntimeProfile;
 
@@ -89,6 +90,8 @@ public:
     // Whether the source waits for its input to become readable, which wakes the scan operator: it has nothing to
     // read until then, so the operator runs no IO task for it.
     virtual bool is_waiting_for_input() const { return false; }
+    // Implies is_waiting_for_input(). The operator starts no new morsel meanwhile, it would have to wait as well.
+    virtual bool is_waiting_for_memory() const { return false; }
 
     virtual void update_chunk_exec_stats(RuntimeState* state) {}
     virtual bool has_reusable_state() const { return false; }
@@ -129,6 +132,12 @@ protected:
     std::atomic<bool> _reach_limit = false;
 
 private:
+    // Runtime IN filters that read a heavy-expression slot. The storage layer cannot evaluate them because
+    // the slot only exists once this ChunkSource has materialized the heavy expressions.
+    std::vector<ExprContext*> _heavy_expr_runtime_in_filters;
+    RuntimeProfile::Counter* _heavy_expr_rf_input_rows = nullptr;
+    RuntimeProfile::Counter* _heavy_expr_rf_output_rows = nullptr;
+
     // _scan_timer = _io_task_wait_timer + _io_task_exec_timer
     RuntimeProfile::Counter* _scan_timer = nullptr;
     RuntimeProfile::Counter* _io_task_wait_timer = nullptr;

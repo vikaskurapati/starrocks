@@ -26,6 +26,7 @@
 #include <random>
 #include <thread>
 
+#include "base/concurrency/await.h"
 #include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
@@ -652,6 +653,50 @@ TEST(LakeReplicationTaskRunnerTest, test_execute_file_copy_tasks_shares_global_p
     ASSERT_OK(second_status);
     EXPECT_EQ(3, max_active.load());
     pool->shutdown();
+}
+
+// A pool shutdown that drops every worker leaves all files uncopied, while their results still hold the OK they start
+// with. The copy must fail instead of passing as complete.
+TEST(LakeReplicationTaskRunnerTest, test_execute_file_copy_tasks_fails_when_pool_shutdown_drops_workers) {
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("lake_repl_dropped")
+                      .set_min_threads(1)
+                      .set_max_threads(1)
+                      .set_max_queue_size(8)
+                      .build(&pool));
+
+    // Holds the only thread, so both copy workers below stay queued.
+    CountDownLatch blocker_started(1);
+    CountDownLatch release_blocker(1);
+    ASSERT_OK(pool->submit_func([&]() {
+        blocker_started.count_down();
+        release_blocker.wait();
+    }));
+    blocker_started.wait();
+
+    std::atomic<int> copied{0};
+    std::vector<LakeReplicationTxnManager::ReplicationTask> tasks;
+    for (int i = 0; i < 4; ++i) {
+        tasks.emplace_back([&]() {
+            copied.fetch_add(1, std::memory_order_relaxed);
+            return Status::OK();
+        });
+    }
+    Status copy_status;
+    std::thread copier([&]() {
+        copy_status = LakeReplicationTxnManager::execute_file_copy_tasks(std::move(tasks), pool.get(), 2);
+    });
+    // EXPECT, not ASSERT, from here on: the blocker still has to be released and the threads joined.
+    EXPECT_TRUE(Awaitility().timeout(10 * 1000 * 1000).until([&]() { return pool->num_queued_tasks() == 2; }));
+
+    // shutdown() drops the queued workers and ends the copier's wait at once, then waits for the blocker.
+    std::thread stopper([&]() { pool->shutdown(); });
+    copier.join();
+    release_blocker.count_down();
+    stopper.join();
+
+    EXPECT_TRUE(copy_status.is_aborted()) << copy_status;
+    EXPECT_EQ(0, copied.load());
 }
 
 // Regression test for the self-deadlock fix: an outer task running on one pool must be
@@ -2828,6 +2873,88 @@ TEST_F(LakeReplicationRemoteStorageTest, PrivateSequentialCopyIsCleanedWhenTxnLo
             _tablet_mgr->segment_location(_target_tablet_id, gen_filename_from(_transaction_id, source_sst));
     EXPECT_FALSE(fs::path_exist(target_path));
     EXPECT_TRUE(_tablet_mgr->get_txn_log(_target_tablet_id, _transaction_id).status().is_not_found());
+}
+
+TEST_F(LakeReplicationRemoteStorageTest, UnprefixedSstRetryIsNotDeletedByAbortedOldWorker) {
+    const std::string payload = "unprefixed-sst-payload";
+    auto mock_fs = std::make_shared<MockStarletFileSystemForReplication>(payload);
+    SyncPoint::GetInstance()->SetCallBack("new_fs_starlet::get_shard_filesystem", [&](void* arg) {
+        *static_cast<absl::StatusOr<std::shared_ptr<staros::starlet::fslib::FileSystem>>*>(arg) = mock_fs;
+    });
+    const std::string sst1 = "aaaaaaaa-bbbb-cccc-dddd-0000000000f1.sst";
+    const std::string sst2 = "bbbbbbbb-bbbb-cccc-dddd-0000000000f2.sst";
+    auto source = std::make_shared<TabletMetadata>(*_src_tablet_metadata);
+    source->set_version(2);
+    source->mutable_sstable_meta()->add_sstables()->set_filename(sst1);
+    source->mutable_sstable_meta()->add_sstables()->set_filename(sst2);
+    SyncPoint::GetInstance()->SetCallBack("LakeReplicationTxnManager::build_source_tablet_meta::inject",
+                                          [&](void* arg) { *static_cast<TabletMetadataPtr*>(arg) = source; });
+
+    CountDownLatch old_copied_sst1(1);
+    CountDownLatch retry_done(1);
+    std::atomic<bool> pause_second_copy{true};
+    std::atomic<int> old_copy_calls{0};
+    SyncPoint::GetInstance()->SetCallBack("LakeReplicationTxnManager::replicate_task::copy_non_segment", [&](void*) {
+        if (pause_second_copy.load() && old_copy_calls.fetch_add(1) == 1) {
+            pause_second_copy.store(false);
+            old_copied_sst1.count_down();
+            retry_done.wait();
+        }
+    });
+
+    const auto original_master_info = get_master_info();
+    TMasterInfo active_master_info = original_master_info;
+    active_master_info.__set_min_active_txn_id(0);
+    ASSERT_TRUE(update_master_info(active_master_info));
+
+    const int64_t old_txn_id = _transaction_id;
+    const int64_t retry_txn_id = _transaction_id + 1;
+    auto old_request = build_request(false /* with_full_path */);
+    old_request.__set_transaction_id(old_txn_id);
+    old_request.__set_virtual_tablet_id(_virtual_tablet_id + 90);
+
+    Status old_status;
+    std::thread old_worker(
+            [&] { old_status = _replication_txn_manager->replicate_lake_remote_storage(old_request, nullptr); });
+
+    // Wait until the old worker has copied sst1 and recorded its destination for cleanup.
+    old_copied_sst1.wait();
+
+    // Complete the retry transaction for the same unprefixed SSTs.
+    auto retry_request = build_request(false /* with_full_path */);
+    retry_request.__set_transaction_id(retry_txn_id);
+    retry_request.__set_virtual_tablet_id(_virtual_tablet_id + 90);
+    ASSERT_OK(_replication_txn_manager->replicate_lake_remote_storage(retry_request, nullptr));
+
+    // Now fail the old worker so its deferred cleanup runs.
+    PFailPointTriggerMode trigger_mode;
+    trigger_mode.set_mode(FailPointTriggerModeType::ENABLE);
+    auto* fp = starrocks::failpoint::FailPointRegistry::GetInstance()->get("put_txn_log_fail");
+    ASSERT_NE(nullptr, fp);
+    fp->setMode(trigger_mode);
+    retry_done.count_down();
+    old_worker.join();
+    trigger_mode.set_mode(FailPointTriggerModeType::DISABLE);
+    fp->setMode(trigger_mode);
+    (void)update_master_info(original_master_info);
+    EXPECT_TRUE(old_status.is_internal_error()) << old_status;
+
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    const auto old_sst1_path = _tablet_mgr->segment_location(_target_tablet_id, gen_filename_from(old_txn_id, sst1));
+    const auto retry_sst1_path =
+            _tablet_mgr->segment_location(_target_tablet_id, gen_filename_from(retry_txn_id, sst1));
+    EXPECT_NE(old_sst1_path, retry_sst1_path);
+    EXPECT_FALSE(fs::path_exist(old_sst1_path));
+    ASSERT_TRUE(fs::path_exist(retry_sst1_path));
+
+    ASSIGN_OR_ABORT(auto local_fs, FileSystemFactory::CreateSharedFromString(retry_sst1_path));
+    ASSIGN_OR_ABORT(auto retry_input, local_fs->new_random_access_file(retry_sst1_path));
+    ASSIGN_OR_ABORT(auto retry_contents, retry_input->read_all());
+    EXPECT_EQ(payload, retry_contents);
+    ASSIGN_OR_ABORT(auto retry_txn_log, _tablet_mgr->get_txn_log(_target_tablet_id, retry_txn_id));
+    ASSERT_EQ(2, retry_txn_log->op_replication().tablet_metadata().sstable_meta().sstables_size());
+    EXPECT_EQ(gen_filename_from(retry_txn_id, sst1),
+              retry_txn_log->op_replication().tablet_metadata().sstable_meta().sstables(0).filename());
 }
 
 // Test Case 1: has_full_path=true, new_fs_starlet returns nullptr

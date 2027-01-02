@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.base.Ordering;
@@ -61,7 +62,8 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
     @Override
     public OptExpression rewrite(OptExpression root, TaskContext taskContext) {
         factory = taskContext.getOptimizerContext().getColumnRefFactory();
-        return root.getOp().accept(new PushDowner(), root, new Context());
+        return root.getOp().accept(new PushDowner(taskContext.getOptimizerContext().getSessionVariable()
+                .isEnableUnionChildSubfieldPushdown()), root, new Context());
     }
 
     public boolean hasRewrite() {
@@ -90,6 +92,11 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
 
     private class PushDowner extends OptExpressionVisitor<OptExpression, Context> {
         private final Map<Integer, Context> cteContextMap = Maps.newHashMap();
+        private final boolean enableUnionChildSubfieldPushdown;
+
+        private PushDowner(boolean enableUnionChildSubfieldPushdown) {
+            this.enableUnionChildSubfieldPushdown = enableUnionChildSubfieldPushdown;
+        }
 
         private Optional<ScalarOperator> pushDownPredicate(OptExpression optExpression, Context context,
                                                            ColumnRefSet checkColumns) {
@@ -289,7 +296,6 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
             ColumnRefSet rightOutput = optExpression.inputAt(1).getOutputColumns();
 
             // check on-predicate used columns
-            Optional<ScalarOperator> onPredicate = Optional.empty();
             if (join.getOnPredicate() != null) {
                 SubfieldExpressionCollector collector = new SubfieldExpressionCollector();
                 join.getOnPredicate().accept(collector, null);
@@ -303,16 +309,20 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
                         checkColumns.union(complexUsedCols);
                     }
                 }
-
-                onPredicate = pushDownExpression(join.getOnPredicate(), context, checkColumns);
             }
             // handle predicate
             Optional<ScalarOperator> predicate = pushDownPredicate(optExpression, context, checkColumns);
 
+            // Above an outer join the columns of its null-supplying child are NULL in the unmatched rows. An expression
+            // that is not NULL then, e.g. array_position([1], NULL), has to be computed above the join. The on-predicate is
+            // evaluated on the input rows, so its expressions, collected afterwards, are not affected.
+            Context localContext = new Context();
+            context = splitNullSensitive(join, leftOutput, rightOutput, context, localContext);
+            Optional<ScalarOperator> onPredicate = pushDownExpression(join.getOnPredicate(), context, checkColumns);
+
             // split push down expressions to left and right child accord by child's output columns
             Context leftContext = new Context();
             Context rightContext = new Context();
-            Context localContext = new Context();
 
             ColumnRefSet childSubfieldOutputs = new ColumnRefSet();
             for (Map.Entry<ColumnRefOperator, ScalarOperator> entry : context.pushDownExprRefs.entrySet()) {
@@ -335,14 +345,11 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
             visitChild(optExpression, 0, leftContext);
             visitChild(optExpression, 1, rightContext);
 
-            // predicate contains non-push-down subfield(subfield in localContext), it must be restored to
-            // original form.
-            if (predicate.isPresent() &&
-                    predicate.get().getUsedColumns().containsAny(localContext.pushDownExprRefs.keySet())) {
-                ReplaceColumnRefRewriter replaceColumnRefRewriter =
-                        new ReplaceColumnRefRewriter(localContext.pushDownExprRefs, true);
-                predicate = Optional.of(replaceColumnRefRewriter.rewrite(predicate.get()));
-            }
+            // on-predicate or predicate contains non-push-down subfield(subfield in localContext), it must be
+            // restored to original form: localContext is computed by the project above the join, so the join
+            // itself can't use it.
+            predicate = predicate.map(p -> restoreLocalSubfield(p, localContext));
+            onPredicate = onPredicate.map(p -> restoreLocalSubfield(p, localContext));
 
             Optional<Operator> project = generatePushDownProject(optExpression, childSubfieldOutputs, localContext);
             if (predicate.isPresent() || onPredicate.isPresent()) {
@@ -360,11 +367,41 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
             return optExpression;
         }
 
+        // Moves the expressions that must not be computed in a null-supplying child of the join to localContext, and
+        // returns the others.
+        private Context splitNullSensitive(LogicalJoinOperator join, ColumnRefSet leftOutput, ColumnRefSet rightOutput,
+                                           Context context, Context localContext) {
+            Context others = new Context();
+            context.pushDownExprRefs.forEach((index, expr) -> {
+                ColumnRefSet usedColumns = expr.getUsedColumns();
+                boolean fromNullSupplyingChild = leftOutput.containsAll(usedColumns) ?
+                        Utils.isNullSupplyingChild(join.getJoinType(), 0) :
+                        rightOutput.containsAll(usedColumns) && Utils.isNullSupplyingChild(join.getJoinType(), 1);
+                boolean local = fromNullSupplyingChild && !Utils.isNullOnNullRow(expr);
+                (local ? localContext : others).put(index, expr);
+            });
+            return others;
+        }
+
+        private ScalarOperator restoreLocalSubfield(ScalarOperator predicate, Context localContext) {
+            if (!predicate.getUsedColumns().containsAny(localContext.pushDownExprRefs.keySet())) {
+                return predicate;
+            }
+            return new ReplaceColumnRefRewriter(localContext.pushDownExprRefs, true).rewrite(predicate);
+        }
+
         @Override
         public OptExpression visitLogicalUnion(OptExpression optExpression, Context context) {
             Optional<ScalarOperator> predicate = pushDownPredicate(optExpression, context, EMPTY_COLUMN_SET);
 
             if (context.pushDownExprRefs.isEmpty()) {
+                if (enableUnionChildSubfieldPushdown) {
+                    // Branch-local expressions still need pushdown even if no subfield is requested above UNION.
+                    // A branch may populate its context, so never share it with another branch.
+                    for (int i = 0; i < optExpression.getInputs().size(); i++) {
+                        visitChild(optExpression, i, new Context());
+                    }
+                }
                 return optExpression;
             }
 

@@ -64,7 +64,7 @@ CREATE TABLE AS SELECT (CTAS) 文を使用して、同期または非同期で�
 
 ## 使用上の注意
 
-- Paimon CTAS の対象テーブルには Paimon カタログを使用してください。Unified Catalog を対象に指定すると、StarRocks はテーブルを作成する前にエラーを返します。対象テーブル名で catalog またはデータベースを省略すると、セッションの現在の catalog またはデータベースが使用されます。サポートされるオプションと失敗時の動作については、[Paimon CTAS](../../../data_source/catalog/paimon_catalog.md#create-table-as-select) を参照してください。
+- Paimon CTAS は v4.2.1 以降でサポートされています。Paimon CTAS の対象テーブルには Paimon カタログを使用してください。Unified Catalog を対象に指定すると、StarRocks はテーブルを作成する前にエラーを返します。対象テーブル名で catalog またはデータベースを省略すると、セッションの現在の catalog またはデータベースが使用されます。サポートされるオプションと失敗時の動作については、[Paimon CTAS](../../../data_source/catalog/paimon_catalog.md#create-table-as-select) を参照してください。
 
 - OLAP テーブルには以下のデフォルトが適用されます。
   - テーブルはデフォルトで重複キーテーブルです。`key_desc` で主キーテーブルとして指定することもできます。
@@ -258,4 +258,18 @@ TaskRun の状態が `SUCCESS` のときに新しいテーブルをクエリし�
 
 ```SQL
 SELECT * FROM order_statistics;
+```
+
+### 実験的なネイティブ GEO カラム
+
+分離された shared-nothing または shared-data のテストクラスターで、FE の起動前に [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。ネイティブ GEO CTAS は、永続および一時の内部 OLAP `DUPLICATE KEY` テーブルで、NULL を許容するスカラー値カラムとして `GEOGRAPHY` と `GEOMETRY` をサポートします。ソース列が `NOT NULL` の場合も、CTAS が推論する GEO 列は NULL を許容します。先頭にはサポート対象のキーカラムを指定します。GEO カラムはキー、パーティション、分散には使用できません。
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
 ```

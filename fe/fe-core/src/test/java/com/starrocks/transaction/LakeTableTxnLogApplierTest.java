@@ -14,6 +14,8 @@
 
 package com.starrocks.transaction;
 
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.alter.reshard.ReshardingPhysicalPartition;
 import com.starrocks.alter.reshard.SplitTabletJob;
@@ -30,8 +32,15 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.compaction.CompactionTxnCommitAttachment;
+import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.PartitionStatistics;
+import com.starrocks.lake.compaction.Quantiles;
+import com.starrocks.persist.proto.PartitionCommitInfoPB;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.base.ColumnIdentifier;
+import com.starrocks.sql.optimizer.statistics.CacheDictManager;
+import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.thrift.TStorageMedium;
 import mockit.Invocation;
@@ -42,10 +51,14 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
@@ -95,9 +108,77 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
                 boolean hasIdentity = identities != null && !identities.isEmpty();
                 Mockito.verify(manager).updateGlobalDict(table, a, 100L, 200L, hasIdentity ? 0L : null);
                 Mockito.verify(manager).updateGlobalDict(table, b, 101L, 200L, hasIdentity ? -7L : null);
+                Mockito.verify(manager).removeGlobalDictsNotValidatedBy(table, List.of(a, b));
                 Mockito.verifyNoMoreInteractions(manager);
             }
         }
+    }
+
+    @Test
+    public void testDictionaryIdentityNullSlotSurvivesProtoRoundTrip() throws Exception {
+        LakeTable table = buildLakeTable();
+        TransactionState state = newTransactionState();
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        ColumnId a = ColumnId.create("a");
+        ColumnId b = ColumnId.create("b");
+        ColumnId c = ColumnId.create("c");
+        PartitionCommitInfo source = new PartitionCommitInfo(physicalPartitionId, 2, 200,
+                List.of(), List.of(a, b, c), List.of(100L, 101L, 102L));
+        source.setDictContentIdentities(Arrays.asList(0L, null, -7L));
+        PartitionCommitInfo restored = PartitionCommitInfo.fromProto(
+                PartitionCommitInfoPB.parseFrom(source.toProto().toByteArray()));
+        TableCommitInfo commit = new TableCommitInfo(tableId);
+        commit.addPartitionCommitInfo(restored);
+        IDictManager manager = Mockito.mock(IDictManager.class);
+        try (MockedStatic<IDictManager> mocked = Mockito.mockStatic(IDictManager.class)) {
+            mocked.when(IDictManager::getInstance).thenReturn(manager);
+            new LakeTableTxnLogApplier(table).applyVisibleLog(state, commit, null);
+            Mockito.verify(manager).updateGlobalDict(table, a, 100L, 200L, 0L);
+            Mockito.verify(manager).updateGlobalDict(table, b, 101L, 200L, null);
+            Mockito.verify(manager).updateGlobalDict(table, c, 102L, 200L, -7L);
+            Mockito.verify(manager).removeGlobalDictsNotValidatedBy(table, List.of(a, b, c));
+            Mockito.verifyNoMoreInteractions(manager);
+        }
+    }
+
+    // On a shared-data table the version time is set at publish, so loads become visible in version order, but a
+    // load that was not checked against the dict still must not let a later checked one revalidate it.
+    @Test
+    public void testALoadNotCheckedAgainstTheDictDropsIt() {
+        LakeTable table = buildLakeTable();
+        ColumnId column = table.getFullSchema().get(0).getColumnId();
+        CacheDictManager manager = new CacheDictManager();
+        AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache =
+                Deencapsulation.getField(manager, "dictStatistics");
+        ColumnIdentifier columnIdentifier = new ColumnIdentifier(tableId, column);
+        try (MockedStatic<IDictManager> mocked = Mockito.mockStatic(IDictManager.class)) {
+            mocked.when(IDictManager::getInstance).thenReturn(manager);
+            cache.put(columnIdentifier, CompletableFuture.completedFuture(Optional.of(new ColumnDict(
+                    ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1), 100L))));
+
+            // Checked against the dict: kept, at the load's version.
+            publishLoad(table, newTransactionState(), 2, 200L, List.of(column));
+            Assertions.assertEquals(200L, cache.synchronous().getIfPresent(columnIdentifier).get().getVersion());
+
+            // Compaction adds no values: kept.
+            publishLoad(table, newCompactionTransactionState(), 3, 300L, List.of());
+            Assertions.assertTrue(cache.asMap().containsKey(columnIdentifier));
+
+            // Not checked against it: dropped.
+            publishLoad(table, newTransactionState(), 4, 400L, List.of());
+            Assertions.assertFalse(cache.asMap().containsKey(columnIdentifier));
+        }
+    }
+
+    private void publishLoad(LakeTable table, TransactionState state, long version, long versionTime,
+                             List<ColumnId> validColumns) {
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        List<Long> collectedVersions = validColumns.stream().map(c -> 100L).toList();
+        PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, version, versionTime,
+                List.of(), validColumns, collectedVersions);
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+        tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+        new LakeTableTxnLogApplier(table).applyVisibleLog(state, tableCommitInfo, /*unused*/null);
     }
 
     @Test
@@ -124,6 +205,65 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertEquals(partitionCommitInfo.getVersionTime(),
                 table.getPartition(partitionId).getDefaultPhysicalPartition()
                         .getVisibleVersionTime());
+    }
+
+    @Test
+    public void testApplyVisibleLogReleasesCompactionScore() {
+        for (boolean compaction : new boolean[] {false, true}) {
+            LakeTable table = buildLakeTable();
+            TransactionState state = compaction ? newCompactionTransactionState() : newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            Quantiles score = new Quantiles(1.0, 2.0, 3.0);
+            PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, 2, 200);
+            partitionCommitInfo.setCompactionScore(score);
+            TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+
+            new LakeTableTxnLogApplier(table).applyVisibleLog(state, tableCommitInfo, /*unused*/null);
+
+            // CompactionMgr has taken the score over, and the transaction does not hold it any longer.
+            Assertions.assertSame(score, compactionScoreInCompactionMgr());
+            Assertions.assertNull(partitionCommitInfo.getCompactionScore());
+        }
+    }
+
+    @Test
+    public void testApplyVisibleLogBatchReleasesCompactionScore() {
+        LakeTable table = buildLakeTable();
+        List<PartitionCommitInfo> partitionCommitInfos = Lists.newArrayList();
+        List<TransactionState> states = Lists.newArrayList();
+        for (long version = 2; version <= 4; version++) {
+            TransactionState state = newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, version, 200 + version);
+            partitionCommitInfo.setCompactionScore(new Quantiles(version, version, version));
+            partitionCommitInfos.add(partitionCommitInfo);
+            TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+            state.putIdToTableCommitInfo(tableId, tableCommitInfo);
+            states.add(state);
+        }
+        Quantiles lastScore = partitionCommitInfos.get(2).getCompactionScore();
+
+        new LakeTableTxnLogApplier(table).applyVisibleLogBatch(new TransactionStateBatch(states), /*unused*/null);
+
+        // The batch publishes the version from its last commit info once every transaction is applied, which
+        // has to keep working after the scores are released.
+        Assertions.assertEquals(4, table.getPartition(partitionId).getDefaultPhysicalPartition().getVisibleVersion());
+        Assertions.assertSame(lastScore, compactionScoreInCompactionMgr());
+        for (PartitionCommitInfo partitionCommitInfo : partitionCommitInfos) {
+            Assertions.assertNull(partitionCommitInfo.getCompactionScore());
+        }
+    }
+
+    private Quantiles compactionScoreInCompactionMgr() {
+        PartitionIdentifier identifier = new PartitionIdentifier(dbId, tableId, physicalPartitionId);
+        for (PartitionStatistics statistics : GlobalStateMgr.getCurrentState().getCompactionMgr().getAllStatistics()) {
+            if (statistics.getPartition().equals(identifier)) {
+                return statistics.getCompactionScore();
+            }
+        }
+        return null;
     }
 
     @Test

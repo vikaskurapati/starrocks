@@ -20,6 +20,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -27,6 +28,7 @@ import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DataSink;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.IcebergRowDeltaSink;
@@ -36,14 +38,15 @@ import com.starrocks.planner.SchemaTableSink;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Optimizer;
@@ -67,6 +70,7 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TPaimonDmlType;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TResultSinkType;
 
@@ -75,6 +79,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 
 public class UpdatePlanner {
 
@@ -92,7 +98,19 @@ public class UpdatePlanner {
         PhysicalPropertySet requiredProperty;
 
         if (targetTable instanceof IcebergTable icebergTable) {
+            if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
+                IcebergPlannerUtils.FileShufflePlan fileShuffle = IcebergPlannerUtils.prepareFileShuffle(icebergTable,
+                        optExprBuilder.getRoot(), outputColumns, colNames, IcebergPlannerUtils.NullFileRows.NONE,
+                        columnRefFactory, query, session);
+                return createUpdatePlan(updateStmt, session, fileShuffle.root(), columnRefFactory,
+                        fileShuffle.sinkColumns(), fileShuffle.sinkColumnNames(), fileShuffle.fileShuffleColumnCount(),
+                        fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), targetTable,
+                        fileShuffle.requiredProperty());
+            }
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
+        } else if (targetTable instanceof PaimonTable paimonTable) {
+            PaimonUtils.validateWriteTarget(paimonTable);
+            requiredProperty = new PhysicalPropertySet();
         } else {
             // OLAP/System: cast output column types to target schema types
             optExprBuilder = castOutputColumnsTypeToTargetColumns(columnRefFactory, targetTable,
@@ -101,7 +119,7 @@ public class UpdatePlanner {
         }
 
         return createUpdatePlan(updateStmt, session, optExprBuilder.getRoot(), columnRefFactory,
-                outputColumns, colNames, targetTable, requiredProperty);
+                outputColumns, colNames, 0, false, new ColumnRefSet(outputColumns), targetTable, requiredProperty);
     }
 
     /**
@@ -110,9 +128,14 @@ public class UpdatePlanner {
     private ExecPlan createUpdatePlan(UpdateStmt updateStmt, ConnectContext session,
                                       OptExpression logicalRoot, ColumnRefFactory columnRefFactory,
                                       List<ColumnRefOperator> outputColumns, List<String> colNames,
-                                      Table targetTable, PhysicalPropertySet requiredProperty) {
+                                      int fileShuffleColumnCount, boolean partitionSpread,
+                                      ColumnRefSet requiredColumns, Table targetTable,
+                                      PhysicalPropertySet requiredProperty) {
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(targetTable);
+        if (targetTable instanceof PaimonTable && !canUsePipeline) {
+            throw new SemanticException("Paimon writes require the pipeline engine");
+        }
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
         if (targetTable instanceof IcebergTable && canUsePipeline) {
             // Before planning, so the optimizer and the fragments see spill on.
@@ -131,8 +154,7 @@ public class UpdatePlanner {
                 optimizerContext.setUpdateTableId(targetTable.getId());
             }
             Optimizer optimizer = OptimizerFactory.create(optimizerContext);
-            OptExpression optimizedPlan = optimizer.optimize(
-                    logicalRoot, requiredProperty, new ColumnRefSet(outputColumns));
+            OptExpression optimizedPlan = optimizer.optimize(logicalRoot, requiredProperty, requiredColumns);
 
             // Build physical plan
             ExecPlan execPlan = PlanFragmentBuilder.createPhysicalPlan(optimizedPlan, session,
@@ -140,15 +162,20 @@ public class UpdatePlanner {
 
             // Setup sink and configure pipeline based on table type
             if (targetTable instanceof IcebergTable icebergTable) {
-                setupIcebergRowDeltaSink(execPlan, colNames, icebergTable, updateStmt.getTargetBranch(), session);
-                IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
+                setupIcebergRowDeltaSink(execPlan, colNames, fileShuffleColumnCount, partitionSpread, icebergTable,
+                        updateStmt.getTargetBranch(), session);
+                IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, canUsePipeline,
+                        fileShuffleColumnCount, partitionSpread);
+            } else if (targetTable instanceof PaimonTable paimonTable) {
+                PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.UPDATE, session);
+                PaimonPlannerUtils.configurePaimonSinkPipeline(execPlan, session, canUsePipeline);
             } else if (targetTable instanceof OlapTable) {
-                setupOlapTableSink(execPlan, updateStmt, session, targetTable, canUsePipeline);
+                setupOlapTableSink(execPlan, updateStmt, session, targetTable, canUsePipeline, colNames);
             } else if (targetTable instanceof SystemTable) {
                 DataSink dataSink = new SchemaTableSink((SystemTable) targetTable,
                         ConnectContext.get().getCurrentComputeResource());
                 execPlan.getFragments().get(0).setSink(dataSink);
-                configureSinkPipelineDop(execPlan, session, canUsePipeline, false);
+                DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline, null, true);
             } else {
                 throw new SemanticException("Unsupported table type: " + targetTable.getClass().getName());
             }
@@ -161,9 +188,10 @@ public class UpdatePlanner {
         }
     }
 
+    // |colNames| are the columns the query of |updateStmt| outputs, in base schema order.
     private void setupOlapTableSink(ExecPlan execPlan, UpdateStmt updateStmt,
                                      ConnectContext session, Table targetTable,
-                                     boolean canUsePipeline) {
+                                     boolean canUsePipeline, List<String> colNames) {
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor olapTuple = descriptorTable.createTupleDescriptor();
         long tableId = targetTable.getId();
@@ -177,10 +205,33 @@ public class UpdatePlanner {
         List<Column> outputSchema = olapTable.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE
                 ? targetTable.getFullSchema()
                 : targetTable.getBaseSchema();
+        boolean autoModeWithWhere = updateStmt.getWherePredicate() != null
+                && session.getSessionVariable().getPartialUpdateMode().equalsIgnoreCase("auto");
+        // The row mode partial update of an auto-mode UPDATE with a WHERE clause writes the columns that
+        // UpdateAnalyzer#columnsWrittenByRow chose, which are the columns its query outputs. Other partial updates
+        // write the keys, the set columns and the generated columns.
+        Set<String> rowModeColumns = null;
+        if (updateStmt.usePartialUpdate() && autoModeWithWhere) {
+            // UpdateAnalyzer chose them for a NORMAL table. Planning off a copy that StatementPlanner took after it
+            // released the lock and took it again can find a schema change started in between, whose shadow indexes
+            // the analyzed query does not write: fail the statement, to be analyzed again, which writes whole rows.
+            if (olapTable.getState() != OlapTable.OlapTableState.NORMAL) {
+                throw new StarRocksPlannerException(String.format("Table %s went into state %s while the UPDATE was "
+                        + "being planned, please retry", olapTable.getName(), olapTable.getState()),
+                        ErrorType.INTERNAL_ERROR);
+            }
+            rowModeColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            rowModeColumns.addAll(colNames);
+        }
         for (Column column : outputSchema) {
-            if (updateStmt.usePartialUpdate() && !column.isGeneratedColumn() &&
-                    !updateStmt.isAssignmentColumn(column.getName()) && !column.isKey()) {
-                continue;
+            if (updateStmt.usePartialUpdate()) {
+                boolean written = rowModeColumns != null
+                        ? rowModeColumns.contains(column.getName())
+                        : column.isGeneratedColumn() || updateStmt.isAssignmentColumn(column.getName())
+                                || column.isKey();
+                if (!written) {
+                    continue;
+                }
             }
             SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(olapTuple);
             slotDescriptor.setIsMaterialized(true);
@@ -204,13 +255,14 @@ public class UpdatePlanner {
                 olapTable.enableReplicatedStorage(), false,
                 olapTable.supportedAutomaticPartition(), session.getCurrentComputeResource());
         if (updateStmt.usePartialUpdate()) {
-            // Row mode for a range-distributed primary-key table whose ORDER BY differs from its primary
-            // key: its column-mode DCG would be dropped by the UNSHARE rewrite a split drags behind it,
-            // so OlapTableSink refuses that mode. Refusing here instead would leave the statement with no
-            // way to run at all -- UpdateAnalyzer only reaches setUsePartialUpdate() with no WHERE
-            // clause, and dropping partial update is what makes a WHERE mandatory. Row mode rewrites
-            // whole rows, survives the split, and needs no WHERE.
-            TPartialUpdateMode mode = MetaUtils.hasSeparateSortKey(olapTable, olapTable.getBaseIndexMetaId())
+            // Row mode for an auto-mode UPDATE with a WHERE clause, which UpdateAnalyzer makes a partial update only
+            // where a row mode partial update fits (UpdateAnalyzer#columnsWrittenByRow), and for a range-distributed
+            // primary-key table whose ORDER BY differs from its primary key: its column-mode DCG would be dropped by
+            // the UNSHARE rewrite a split drags behind it, so OlapTableSink refuses that mode. Refusing here instead
+            // would leave an auto-mode UPDATE without a WHERE clause no way to run at all -- dropping partial update
+            // is what makes a WHERE mandatory. Row mode rewrites whole rows, survives the split, and needs no WHERE.
+            TPartialUpdateMode mode = autoModeWithWhere
+                    || MetaUtils.hasSeparateSortKey(olapTable, olapTable.getBaseIndexMetaId())
                     ? TPartialUpdateMode.ROW_MODE
                     : TPartialUpdateMode.COLUMN_UPDATE_MODE;
             ((OlapTableSink) dataSink).setPartialUpdateMode(mode);
@@ -238,11 +290,13 @@ public class UpdatePlanner {
             throw new SemanticException(e.getMessage());
         }
 
-        configureSinkPipelineDop(execPlan, session, canUsePipeline, true);
+        DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline,
+                PlanFragment::setHasOlapTableSink, true);
     }
 
-    private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames,
-                                          IcebergTable icebergTable, String targetBranch, ConnectContext session) {
+    private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames, int fileShuffleColumnCount,
+                                          boolean partitionSpread, IcebergTable icebergTable, String targetBranch,
+                                          ConnectContext session) {
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor rowDeltaTuple = descriptorTable.createTupleDescriptor();
 
@@ -263,6 +317,8 @@ public class UpdatePlanner {
                 icebergTable, rowDeltaTuple, session.getSessionVariable(), TIcebergWriteMode.ROW_DELTA_UPDATE);
         dataSink.init();
         dataSink.setTargetBranch(targetBranch);
+        dataSink.setFileShuffleColumnCount(fileShuffleColumnCount);
+        dataSink.setPartitionSpread(partitionSpread);
 
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
         // The BE partitions the output by the spec of the table descriptor built now.
@@ -276,31 +332,6 @@ public class UpdatePlanner {
         dataSink.setSinkExtraInfo(icebergSinkExtra);
 
         execPlan.getFragments().get(0).setSink(dataSink);
-    }
-
-    /**
-     * Configures pipeline DOP for OLAP table sink.
-     */
-    private void configureSinkPipelineDop(ExecPlan execPlan, ConnectContext session,
-                                           boolean canUsePipeline, boolean isOlapSink) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        SessionVariable sv = session.getSessionVariable();
-        if (sv.getEnableAdaptiveSinkDop()) {
-            long warehouseId = session.getCurrentComputeResource().getWarehouseId();
-            sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
-        } else {
-            sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
-        }
-        if (isOlapSink) {
-            sinkFragment.setHasOlapTableSink();
-        }
-        sinkFragment.setForceSetTableSinkDop();
-        sinkFragment.setForceAssignScanRangesPerDriverSeq();
-        sinkFragment.disableRuntimeAdaptiveDop();
     }
 
     private static OptExprBuilder castOutputColumnsTypeToTargetColumns(ColumnRefFactory columnRefFactory,

@@ -37,15 +37,13 @@ import com.starrocks.sql.optimizer.base.OrderSpec;
 import com.starrocks.sql.optimizer.base.Ordering;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
-import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalProjectOperator;
@@ -54,6 +52,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperat
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -127,6 +126,11 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     // fragmentUseDictExprs: record the dict columns used in this fragment, to
     // compute which expressions & dict should save in the fragment
     private OptExpression rewriteImpl(OptExpression optExpression, ColumnRefSet fragmentUsedDictExprs) {
+        if (optExpression.getOp() instanceof PhysicalCTEProduceOperator) {
+            // A CTE producer is the root of its own fragment, like the child of an exchange: it must not inherit the
+            // dict columns of the fragment that holds the CTE anchor, whose dicts it does not carry.
+            fragmentUsedDictExprs = new ColumnRefSet();
+        }
         // should get DecodeInfo before rewrite operator
         DecodeInfo decodeInfo = context.operatorDecodeInfo.get(optExpression.getOp());
         if (decodeInfo == null) {
@@ -296,6 +300,24 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         final DecodeInfo finalInfo = info;
         encodedUnionColumns.union(unionOp.getOutputColumnRefOp().stream().filter(
                 c -> finalInfo.outputStringColumns.contains(c) || finalInfo.usedStringColumns.contains(c)).toList());
+        // outputStringColumns only holds what the union's own projection outputs. A union output the projection
+        // drops (a column only the branch predicates of a split scan OR read) is still encoded in every branch,
+        // so the output itself must be encoded as well. Only do so when every branch supplies an encoded value, an
+        // encoded column or a constant the union dictionary encodes; otherwise the branches disagree on its type.
+        for (int i = 0; i < unionOp.getOutputColumnRefOp().size(); ++i) {
+            final int idx = i;
+            ColumnRefOperator output = unionOp.getOutputColumnRefOp().get(i);
+            if (encodedUnionColumns.contains(output) || !context.stringRefToDictRefMap.containsKey(output)) {
+                continue;
+            }
+            List<ColumnRefOperator> branchColumns =
+                    unionOp.getChildOutputColumns().stream().map(children -> children.get(idx)).toList();
+            if (branchColumns.stream().anyMatch(finalInfo.inputStringColumns::contains) &&
+                    branchColumns.stream().allMatch(c -> finalInfo.inputStringColumns.contains(c) ||
+                            context.unionDictionaryManager.isSupportedConstant(c))) {
+                encodedUnionColumns.union(output);
+            }
+        }
         List<Map<Integer, ConstantOperator>> constantMappings =
                 context.unionDictionaryManager.generateConstantEncodingMap(
                         unionOp.getOutputColumnRefOp(), unionOp.getChildOutputColumns(), encodedUnionColumns);
@@ -644,7 +666,9 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             }
             function = (TableFunction) ExprUtils.getBuiltinFunction(
                     FunctionSet.UNNEST, argTypes, function.getArgNames(), Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+            function = (TableFunction) function.copy();
             function.setIsLeftJoin(tableFunc.getFn().isLeftJoin());
+            function.setIsArrayJoin(tableFunc.getFn().isArrayJoin());
         }
 
         ScalarOperator predicate = rewritePredicate(tableFunc.getPredicate(), inputStringRefs);
@@ -677,50 +701,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                     .map(p -> rewritePredicate(p, info.inputStringColumns)).collect(Collectors.toList());
             builder.setPrunedPartitionPredicates(prunedPredicates);
         }
-        builder.setProjection(rewriteProjection(scanOperator.getProjection(), info.inputStringColumns));
-        return rewriteOptExpression(optExpression, builder.build(), info.outputStringColumns);
-    }
-
-    @Override
-    public OptExpression visitPhysicalHiveScan(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
-        PhysicalHiveScanOperator scanOperator = (PhysicalHiveScanOperator) optExpression.getOp();
-        DecodeInfo info = context.operatorDecodeInfo.get(scanOperator);
-
-        Map<ColumnRefOperator, Column> newRefToMetaMap = Maps.newHashMap();
-        List<Pair<Integer, ColumnDict>> dicts = Lists.newArrayList();
-        rewriteColumnRefToMetaMap(scanOperator, info, newRefToMetaMap, dicts);
-
-        PhysicalHiveScanOperator.Builder builder = PhysicalHiveScanOperator.builder();
-        builder.withOperator(scanOperator);
-        builder.setColRefToColumnMetaMap(newRefToMetaMap);
-        builder.setScanPredicates(
-                rewriteScanPredicate(
-                        scanOperator.getScanOperatorPredicates(), newRefToMetaMap, info.inputStringColumns));
-        builder.setGlobalDicts(dicts).setGlobalDictsExpr(computeDictExpr(fragmentUseDictExprs));
-
-        builder.setPredicate(rewritePredicate(scanOperator.getPredicate(), info.inputStringColumns));
-        builder.setProjection(rewriteProjection(scanOperator.getProjection(), info.inputStringColumns));
-        return rewriteOptExpression(optExpression, builder.build(), info.outputStringColumns);
-    }
-
-    @Override
-    public OptExpression visitPhysicalIcebergScan(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
-        PhysicalIcebergScanOperator scanOperator = (PhysicalIcebergScanOperator) optExpression.getOp();
-        DecodeInfo info = context.operatorDecodeInfo.get(scanOperator);
-
-        Map<ColumnRefOperator, Column> newRefToMetaMap = Maps.newHashMap();
-        List<Pair<Integer, ColumnDict>> dicts = Lists.newArrayList();
-        rewriteColumnRefToMetaMap(scanOperator, info, newRefToMetaMap, dicts);
-
-        PhysicalIcebergScanOperator.Builder builder = PhysicalIcebergScanOperator.builder();
-        builder.withOperator(scanOperator);
-        builder.setColRefToColumnMetaMap(newRefToMetaMap);
-        builder.setScanPredicates(
-                rewriteScanPredicate(
-                        scanOperator.getScanOperatorPredicates(), newRefToMetaMap, info.inputStringColumns));
-        builder.setGlobalDicts(dicts).setGlobalDictsExpr(computeDictExpr(fragmentUseDictExprs));
-
-        builder.setPredicate(rewritePredicate(scanOperator.getPredicate(), info.inputStringColumns));
         builder.setProjection(rewriteProjection(scanOperator.getProjection(), info.inputStringColumns));
         return rewriteOptExpression(optExpression, builder.build(), info.outputStringColumns);
     }
@@ -813,34 +793,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             collectDictExprChain(dictRef.getId(), dictExprs);
         }
         return dictExprs;
-    }
-
-    private ScanOperatorPredicates rewriteScanPredicate(ScanOperatorPredicates predicates,
-                                                        Map<ColumnRefOperator, Column> newmap, ColumnRefSet inputs) {
-        ScanOperatorPredicates newPredicates = predicates.clone();
-        newPredicates.getNoEvalPartitionConjuncts().clear();
-        newPredicates.getNoEvalPartitionConjuncts().addAll(
-                predicates.getNoEvalPartitionConjuncts().stream().map(x -> rewritePredicate(x, inputs))
-                        .toList());
-        newPredicates.getNonPartitionConjuncts().clear();
-        newPredicates.getNonPartitionConjuncts().addAll(
-                predicates.getNonPartitionConjuncts().stream().map(x -> rewritePredicate(x, inputs))
-                        .toList());
-        newPredicates.getMinMaxConjuncts().clear();
-        newPredicates.getMinMaxConjuncts().addAll(
-                predicates.getMinMaxConjuncts().stream().map(x -> rewritePredicate(x, inputs))
-                        .toList());
-
-        newPredicates.getMinMaxColumnRefMap().clear();
-        for (Map.Entry<ColumnRefOperator, Column> kv : predicates.getMinMaxColumnRefMap().entrySet()) {
-            if (context.stringRefToDictRefMap.containsKey(kv.getKey())) {
-                newPredicates.getMinMaxColumnRefMap().put(context.stringRefToDictRefMap.get(kv.getKey()),
-                        newmap.get(context.stringRefToDictRefMap.get(kv.getKey())));
-            } else {
-                newPredicates.getMinMaxColumnRefMap().put(kv.getKey(), kv.getValue());
-            }
-        }
-        return newPredicates;
     }
 
     private void rewriteColumnRefToMetaMap(PhysicalScanOperator scanOperator,
@@ -976,6 +928,16 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             }
 
             return Optional.empty();
+        }
+
+        @Override
+        public ScalarOperator visitBinaryPredicate(BinaryPredicateOperator predicate, Void context) {
+            ScalarOperator result = super.visitBinaryPredicate(predicate, context);
+            if (result != predicate) {
+                // A correlated predicate of NOT IN must not become a key of the null aware left anti join.
+                result.setCorrelated(predicate.isCorrelated());
+            }
+            return result;
         }
     }
 }

@@ -55,7 +55,11 @@ import com.starrocks.persist.ReleaseAlterJobHistorySchemaLog;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
-import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.system.SystemInfoService;
+import com.starrocks.task.AgentBatchTask;
+import com.starrocks.task.AgentTask;
+import com.starrocks.task.AgentTaskQueue;
+import com.starrocks.thrift.TTaskType;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.warehouse.WarehouseIdleChecker;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
@@ -65,7 +69,6 @@ import org.apache.hadoop.util.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -291,13 +294,22 @@ public abstract class AlterJobV2 implements Writable {
         boolean expired = true;
         try {
             GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+            // Throws once the database is erased, which removes its transaction manager
+            // (LocalMetastore#onEraseDatabase): no transaction can be bound to the history schema after that, not
+            // even an explicit one that belongs to no database yet, which the check below would still wait for.
+            // A dropped database keeps its manager until it is erased, as it may still be recovered, and is checked
+            // like a live one.
+            txnMgr.getDatabaseTransactionMgr(dbId);
             // isPreviousTransactionsFinished scans only DatabaseTransactionMgr.idToRunningTransactionState.
             // A multi-statement Stream Load is missing from it while its first sub-task runs, yet that
             // sub-task's sink is already bound to a schema id -- releasing the payload here would strand its
             // publish exactly like StarRocksTest#12167. Hold the snapshot until it is registered too.
-            expired = txnMgr.isPreviousTransactionsFinished(historySchema.getHistoryTxnIdThreshold(), dbId,
-                            Lists.newArrayList(tableId))
-                    && !txnMgr.hasRunningExplicitTransactionBefore(historySchema.getHistoryTxnIdThreshold(), dbId);
+            // The explicit transactions are checked first: one that is gone from them has ended its statements
+            // and its table list is complete, so the second scan still sees it while it is COMMITTED. The other
+            // order misses a transaction that attaches the table after the first scan and COMMITs before the second.
+            expired = !txnMgr.hasRunningExplicitTransactionBefore(historySchema.getHistoryTxnIdThreshold(), dbId)
+                    && txnMgr.isPreviousTransactionsFinished(historySchema.getHistoryTxnIdThreshold(), dbId,
+                            Lists.newArrayList(tableId));
         } catch (Exception e) {
             // As isPreviousTransactionsFinished said, exception happens only when db does not exist,
             // so could clean the history schema safely
@@ -520,6 +532,49 @@ public abstract class AlterJobV2 implements Writable {
      * alter_table_timeout_second. Default: nothing to do.
      */
     protected void onComputeResourceUnavailable() {
+    }
+
+    /**
+     * Throws to cancel the job when an unfinished task of {@code batchTask} was sent to a node that has since been
+     * dropped. An ALTER task is resent only when its own node reports its tasks (ReportHandler#taskReport), and the
+     * finish report of a node that is no longer in the cluster is refused (LeaderImpl#finishTask). Such a task can
+     * therefore neither finish nor fail, and only the day-long alter_table_timeout_second would end the job.
+     *
+     * <p>A node that is down or restarting is still in the cluster, so it does not count here: it gets its lost
+     * tasks again with its next task report. A node dropped and added back has a new id, so it does count.
+     *
+     * <p>The tasks are not moved to another node, because the dropped process may still be running them. It would
+     * then overwrite the txn log of the new run, possibly between two publish attempts. The retried ALTER has its own
+     * txn id, so nothing the old process still writes can reach it.
+     *
+     * <p>AgentTaskQueue holds a task until its success report is accepted. The task is marked finished only later, by
+     * a worker that waits for the table lock, so an unfinished task that has left the queue is not lost.
+     */
+    protected static void checkTaskNodesNotDropped(AgentBatchTask batchTask) throws AlterCancelException {
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        for (AgentTask task : batchTask.getAllTasks()) {
+            long nodeId = task.getBackendId();
+            if (!task.isFinished() && clusterInfo.getBackendOrComputeNode(nodeId) == null
+                    && AgentTaskQueue.getTask(nodeId, TTaskType.ALTER, task.getSignature()) == task) {
+                throw new AlterCancelException("node " + nodeId + " was dropped before it finished its alter tasks, "
+                        + "e.g. tablet " + task.getTabletId() + ". Please retry the ALTER");
+            }
+        }
+    }
+
+    /**
+     * {@link #checkTaskNodesNotDropped} for {@link #onComputeResourceUnavailable()}: dropping the last node of a
+     * warehouse also leaves the job without a compute resource, so it never reaches runRunningJob().
+     */
+    protected void cancelIfTaskNodeDropped(AgentBatchTask batchTask) {
+        if (jobState != JobState.RUNNING || batchTask == null) {
+            return;
+        }
+        try {
+            checkTaskNodesNotDropped(batchTask);
+        } catch (AlterCancelException e) {
+            cancelInternal(e.getMessage());
+        }
     }
 
     protected boolean cancelInternal(String errMsg) {
@@ -809,25 +864,7 @@ public abstract class AlterJobV2 implements Writable {
         indexMeta.setDefineStmt(orgIndexMeta.getDefineStmt());
         indexMeta.setDbId(orgIndexMeta.getDbId());
         indexMeta.setSyncMvRequiredTxnId(orgIndexMeta.getSyncMvRequiredTxnId());
-        if (orgIndexMeta.getSyncMvDefinition() != null) {
-            indexMeta.setSyncMvDefinition(orgIndexMeta.getSyncMvDefinition().withSchema(indexMeta.getSchema()));
-            // New definitions must fail closed; legacy recovery below remains best effort.
-            try {
-                indexMeta.gsonPostProcess();
-            } catch (IOException e) {
-                throw new SemanticException("Failed to rebuild synchronous MV definition for index " +
-                        indexMeta.getIndexMetaId(), e);
-            }
-            return;
-        }
-        if (indexMeta.getDefineStmt() != null) {
-            try {
-                indexMeta.gsonPostProcess();
-            } catch (IOException e) {
-                LOG.warn("rebuild defined stmt of index meta {}(org)/{}(new) failed :",
-                        orgIndexMeta.getIndexMetaId(), indexMeta.getIndexMetaId(), e);
-            }
-        }
+        indexMeta.setSyncMvRecord(orgIndexMeta.getSyncMvRecord());
     }
 
     public void addTabletIdMap(long partitionId, long rollupTabletId, long baseTabletId) {

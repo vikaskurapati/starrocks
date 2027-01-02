@@ -1702,6 +1702,77 @@ TEST(TabletRangeHelperTest, test_create_seek_range_projection_null_default) {
     EXPECT_TRUE(sr.inclusive_upper());
 }
 
+// A string trailing key declared `DEFAULT 'NULL'`: the projection must route an old row by the value the segment
+// scan reads for it (TabletColumn::old_rows_read_default()), or the range and the rows it covers disagree. A NOT
+// NULL key reads the string "NULL", a nullable key keeps reading SQL NULL.
+TEST(TabletRangeHelperTest, test_create_seek_range_projection_string_null_text_default) {
+    auto seg = make_dup_key_schema(104, 1, false, false, "");
+
+    // Current sort key: [k0 INT, k1 VARCHAR(10) DEFAULT 'NULL'].
+    auto make_current_schema = [](int schema_id, bool k1_nullable) {
+        TabletSchemaPB pb;
+        pb.set_keys_type(DUP_KEYS);
+        pb.set_id(schema_id);
+        pb.set_num_short_key_columns(1);
+        pb.set_num_rows_per_row_block(65535);
+        auto* k0 = pb.add_column();
+        k0->set_unique_id(1);
+        k0->set_name("k0");
+        k0->set_type("INT");
+        k0->set_is_key(true);
+        k0->set_is_nullable(false);
+        pb.add_sort_key_idxes(0);
+        auto* k1 = pb.add_column();
+        k1->set_unique_id(2);
+        k1->set_name("k1");
+        k1->set_type("VARCHAR");
+        k1->set_length(10);
+        k1->set_is_key(true);
+        k1->set_is_nullable(k1_nullable);
+        k1->set_default_value("NULL");
+        pb.add_sort_key_idxes(1);
+        return TabletSchema::create(pb);
+    };
+
+    auto append_varchar = [](TuplePB* t, const std::string& v) {
+        DatumVariant(get_type_info(LogicalType::TYPE_VARCHAR), Datum(Slice(v))).to_proto(t->add_values());
+    };
+    auto project = [&](const TabletSchemaCSPtr& cur, const std::string& trailing) {
+        TabletRangePB r;
+        r.set_lower_bound_included(true);
+        r.set_upper_bound_included(false);
+        append_int(r.mutable_lower_bound(), 10);
+        append_varchar(r.mutable_lower_bound(), trailing);
+        append_int(r.mutable_upper_bound(), 20);
+        append_varchar(r.mutable_upper_bound(), trailing);
+        return TabletRangeHelper::create_seek_range_from(r, seg, nullptr, cur);
+    };
+
+    TabletSchemaCSPtr not_null_key = make_current_schema(204, /*k1_nullable=*/false);
+    // D = "NULL" > "M": an old row (p, "NULL") sorts above (p, "M"), so it stays under the lower bound and
+    // falls outside the upper.
+    {
+        ASSIGN_OR_ABORT(auto sr, project(not_null_key, "M"));
+        EXPECT_TRUE(sr.inclusive_lower());
+        EXPECT_FALSE(sr.inclusive_upper());
+    }
+    // D = "NULL" < "O": the old row sorts below (p, "O").
+    {
+        ASSIGN_OR_ABORT(auto sr, project(not_null_key, "O"));
+        EXPECT_FALSE(sr.inclusive_lower());
+        EXPECT_TRUE(sr.inclusive_upper());
+    }
+
+    // D = NULL < "M": the old row sorts below (p, "M"). An earlier version may have compacted one child of a split
+    // at (p, "M") on this basis, so the row must not move to the other child.
+    TabletSchemaCSPtr nullable_key = make_current_schema(205, /*k1_nullable=*/true);
+    {
+        ASSIGN_OR_ABORT(auto sr, project(nullable_key, "M"));
+        EXPECT_FALSE(sr.inclusive_lower());
+        EXPECT_TRUE(sr.inclusive_upper());
+    }
+}
+
 // Projecting a wider bound requires the current schema; without it the helper must fail loudly rather than
 // silently drop the trailing values (which would misroute boundary-prefix rows).
 TEST(TabletRangeHelperTest, test_create_seek_range_wider_bound_requires_current_schema) {
@@ -1716,6 +1787,44 @@ TEST(TabletRangeHelperTest, test_create_seek_range_wider_bound_requires_current_
     auto st = TabletRangeHelper::create_seek_range_from(r, seg, nullptr, /*current_schema=*/nullptr);
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.status().is_corruption()) << st.status();
+}
+
+// Rowset::get_seek_range() looks the current schema up only when needs_current_schema() is true, so it must be
+// true exactly when create_seek_range_from() reads the current schema: when a present bound is wider than the
+// segment's sort key.
+TEST(TabletRangeHelperTest, test_needs_current_schema_only_for_wider_bound) {
+    auto seg = make_dup_key_schema(103, 2, false, false, ""); // sort key [k0, k1]
+
+    // A range whose lower and upper bounds have |lower_values| and |upper_values| values; 0 leaves it unbounded.
+    auto make_range = [](int lower_values, int upper_values) {
+        TabletRangePB r;
+        if (lower_values > 0) {
+            r.set_lower_bound_included(true);
+            for (int i = 0; i < lower_values; i++) {
+                append_int(r.mutable_lower_bound(), 10);
+            }
+        }
+        if (upper_values > 0) {
+            r.set_upper_bound_included(false);
+            for (int i = 0; i < upper_values; i++) {
+                append_int(r.mutable_upper_bound(), 20);
+            }
+        }
+        return r;
+    };
+
+    // Without a current schema, decoding a bound of at least the sort-key arity succeeds exactly when
+    // needs_current_schema() is false.
+    const std::vector<std::pair<int, int>> cases = {{0, 0}, {2, 2}, {2, 0}, {0, 2}, {3, 2}, {2, 3}, {0, 3}, {3, 0}};
+    for (const auto& [lower_values, upper_values] : cases) {
+        auto r = make_range(lower_values, upper_values);
+        const bool needs = TabletRangeHelper::needs_current_schema(r, *seg);
+        EXPECT_EQ(lower_values > 2 || upper_values > 2, needs) << lower_values << "/" << upper_values;
+        auto decoded = TabletRangeHelper::create_seek_range_from(r, seg, nullptr, /*current_schema=*/nullptr);
+        EXPECT_EQ(!needs, decoded.ok()) << lower_values << "/" << upper_values << ": " << decoded.status();
+    }
+    // A narrower bound is rejected whatever the current schema is, so it needs none.
+    EXPECT_FALSE(TabletRangeHelper::needs_current_schema(make_range(1, 1), *seg));
 }
 
 } // namespace starrocks::lake

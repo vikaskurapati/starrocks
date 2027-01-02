@@ -38,8 +38,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <string_view>
 #include <utility>
 
 #include "base/bit/rle_encoding.h"
@@ -49,7 +51,9 @@
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "cache/mem_cache/page_handle.h"
+#include "column/binary_column.h"
 #include "column/chunk_factory.h"
+#include "column/const_column.h"
 #include "column/datum_tuple.h"
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
@@ -232,6 +236,15 @@ static const std::pair<const GeoTypeDescriptor*, int16_t> kGeoStorageCases[] = {
         {&kCustomGeometryStorageDescriptor, 0}, {&kCustomGeometryStorageDescriptor, 1},
 };
 
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+// Check the common rejection predicate for every descriptor. Each threadsafe death test also starts
+// a new BE process, so exercise each public read entry point once unless the full matrix is requested.
+static bool run_all_geo_death_tests() {
+    const char* all = std::getenv("STARROCKS_GEO_FULL_DEATH_TESTS");
+    return all != nullptr && std::string_view(all) == "1";
+}
+#endif
+
 TEST_F(SegmentReaderWriterTest, nullable_geo_plain_v2_scan_and_rowids) {
     constexpr size_t kPageTarget = 4096;
     // ISO WKB LINESTRING EMPTY and a linestring larger than the page target, both little-endian.
@@ -376,6 +389,16 @@ TEST_F(SegmentReaderWriterTest, nullable_geo_plain_v2_scan_and_rowids) {
 
 #if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
         testing::FLAGS_gtest_death_test_style = "threadsafe";
+        auto bare_dst = GeoColumn::create(GeoColumnDescriptor{descriptor});
+        ASSERT_OK(col->seek_to_first());
+        size_t bare_count = 1;
+        const auto* scalar = down_cast<ScalarColumnIterator*>(col.get());
+        EXPECT_FALSE(scalar->_geo_destination_matches(bare_dst.get()));
+        const bool representative = test_descriptor == &kGeographyStorageDescriptor && null_encoding == 0;
+        if (representative || run_all_geo_death_tests()) {
+            EXPECT_DEATH((void)col->next_batch(&bare_count, bare_dst.get()),
+                         "GEO read destination descriptor mismatch");
+        }
         auto wrong_crs = descriptor;
         wrong_crs.crs += "-other";
         auto wrong_srid = descriptor;
@@ -385,11 +408,149 @@ TEST_F(SegmentReaderWriterTest, nullable_geo_plain_v2_scan_and_rowids) {
                     NullableColumn::create(GeoColumn::create(GeoColumnDescriptor{wrong}), NullColumn::create());
             ASSERT_OK(col->seek_to_first());
             size_t count = 2;
-            EXPECT_DEATH((void)col->next_batch(SparseRange<>(0, 2), wrong_dst.get()),
-                         "GEO read destination descriptor mismatch");
-            EXPECT_DEATH((void)col->next_batch(&count, wrong_dst.get()), "GEO read destination descriptor mismatch");
-            EXPECT_DEATH((void)col->fetch_values_by_rowid(rowids, std::size(rowids), wrong_dst.get()),
-                         "GEO read destination descriptor mismatch");
+            EXPECT_FALSE(scalar->_geo_destination_matches(wrong_dst.get()));
+            if ((representative && wrong.crs != descriptor.crs) || run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->next_batch(SparseRange<>(0, 2), wrong_dst.get()),
+                             "GEO read destination descriptor mismatch");
+            }
+            if (run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->next_batch(&count, wrong_dst.get()),
+                             "GEO read destination descriptor mismatch");
+            }
+            if ((representative && wrong.srid != descriptor.srid) || run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->fetch_values_by_rowid(rowids, std::size(rowids), wrong_dst.get()),
+                             "GEO read destination descriptor mismatch");
+            }
+        }
+#endif
+    }
+}
+
+TEST_F(SegmentReaderWriterTest, non_nullable_geo_plain_v2_scan_and_rowids) {
+    constexpr size_t kPageTarget = 4096;
+    // Big-endian WKB POINT (1 0).
+    std::string point(21, '\0');
+    point[4] = 1;
+    point[5] = 0x3f;
+    point[6] = static_cast<char>(0xf0);
+    // Little-endian WKB LINESTRING EMPTY and a LINESTRING larger than the page target.
+    std::string empty_line(1, '\1');
+    put_fixed32_le(&empty_line, 2);
+    put_fixed32_le(&empty_line, 0);
+    std::string long_line(1, '\1');
+    put_fixed32_le(&long_line, 2);
+    put_fixed32_le(&long_line, 256);
+    long_line.resize(9 + 256 * 2 * sizeof(double), '\0');
+    // Little-endian WKB POINT (2 0).
+    std::string last_point(1, '\1');
+    put_fixed32_le(&last_point, 1);
+    put_fixed64_le(&last_point, std::bit_cast<uint64_t>(2.0));
+    put_fixed64_le(&last_point, 0);
+    const Slice input[] = {point, point, empty_line, long_line, last_point};
+
+    for (const auto& descriptor :
+         {kGeographyStorageDescriptor, kGeometryStorageDescriptor, kCustomGeometryStorageDescriptor}) {
+        SCOPED_TRACE(descriptor.crs);
+        const auto type = descriptor.logical_type == GEO_LOGICAL_TYPE_GEOGRAPHY ? TYPE_GEOGRAPHY : TYPE_GEOMETRY;
+        auto tablet = std::make_shared<TabletSchema>();
+        TabletColumn key(STORAGE_AGGREGATE_NONE, TYPE_INT, false, 0, sizeof(int32_t));
+        key.set_name("key");
+        key.set_is_key(true);
+        tablet->append_column(key);
+        TabletColumn value(STORAGE_AGGREGATE_NONE, type, false, 1, 0);
+        value.set_name("geo");
+        value.set_geo_descriptor(descriptor);
+        value.set_zstd_compression_page_size(kPageTarget);
+        tablet->append_column(value);
+
+        const auto schema = ChunkHelper::convert_schema(tablet);
+        auto src = ChunkFactory::new_chunk(schema, std::size(input));
+        auto* src_geo = dynamic_cast<GeoColumn*>(src->get_column_raw_ptr_by_index(1));
+        ASSERT_NE(nullptr, src_geo);
+        for (size_t i = 0; i < std::size(input); ++i) {
+            src->get_column_raw_ptr_by_index(0)->append_datum(Datum(static_cast<int32_t>(i)));
+            src_geo->append_wkb(input[i]);
+        }
+
+        const auto filename = kSegmentDir + "/non_nullable_geo_plain_" + descriptor.crs;
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(filename));
+        SegmentWriter writer(std::move(wfile), 0, tablet, {});
+        ASSERT_OK(writer.init());
+        ASSERT_OK(writer.append_chunk(*src));
+        uint64_t file_size, index_size, footer_position;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(filename));
+        SegmentFooterPB footer;
+        ASSERT_OK(Segment::parse_segment_footer(rfile.get(), &footer, nullptr, nullptr).status());
+        ASSERT_EQ(type, footer.columns(1).type());
+        ASSERT_EQ(PLAIN_ENCODING, footer.columns(1).encoding());
+        ASSERT_FALSE(footer.columns(1).is_nullable());
+
+        ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{filename}, 0, tablet));
+        OlapReaderStatistics stats;
+        ColumnIteratorOptions col_opts;
+        col_opts.stats = &stats;
+        col_opts.read_file = rfile.get();
+        col_opts.use_page_cache = false;
+        ASSIGN_OR_ABORT(auto col, segment->new_column_iterator(tablet->column(1), nullptr));
+        ASSERT_OK(col->init(col_opts));
+        ASSERT_EQ(2, segment->column(1)->num_data_pages());
+
+        const auto check_selection = [&](const Column* column, const auto& rowids) {
+            const auto* geo = dynamic_cast<const GeoColumn*>(column);
+            ASSERT_NE(nullptr, geo);
+            ASSERT_EQ(std::size(rowids), geo->size());
+            EXPECT_EQ(descriptor, geo->descriptor().type);
+            for (size_t i = 0; i < std::size(rowids); ++i) {
+                EXPECT_EQ(input[rowids[i]], geo->get_wkb(i));
+            }
+        };
+
+        const rowid_t all_rowids[] = {0, 1, 2, 3, 4};
+        auto sequential = src_geo->clone_empty();
+        ASSERT_OK(col->seek_to_first());
+        size_t count = std::size(all_rowids);
+        ASSERT_OK(col->next_batch(&count, sequential.get()));
+        ASSERT_EQ(std::size(all_rowids), count);
+        check_selection(sequential.get(), all_rowids);
+
+        SparseRange<> range(0, 1);
+        range.add(Range<>(2, 3));
+        range.add(Range<>(4, 5));
+        const rowid_t rowids[] = {0, 2, 4};
+        ASSERT_NE(input[rowids[0]], input[rowids[1]]);
+        ASSERT_NE(input[rowids[0]], input[rowids[2]]);
+        ASSERT_NE(input[rowids[1]], input[rowids[2]]);
+        auto sparse = src_geo->clone_empty();
+        ASSERT_OK(col->seek_to_first());
+        ASSERT_OK(col->next_batch(range, sparse.get()));
+        check_selection(sparse.get(), rowids);
+
+        auto selected = src_geo->clone_empty();
+        ASSERT_OK(col->fetch_values_by_rowid(rowids, std::size(rowids), selected.get()));
+        check_selection(selected.get(), rowids);
+
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+        testing::FLAGS_gtest_death_test_style = "threadsafe";
+        auto wrong_crs = descriptor;
+        wrong_crs.crs += "-other";
+        auto wrong_srid = descriptor;
+        wrong_srid.srid = descriptor.srid.has_value() ? std::nullopt : std::optional<int32_t>(4326);
+        auto wrong_crs_dst = GeoColumn::create(GeoColumnDescriptor{wrong_crs});
+        auto wrong_srid_dst = GeoColumn::create(GeoColumnDescriptor{wrong_srid});
+        auto binary_dst = BinaryColumn::create();
+        auto constant_data = GeoColumn::create(GeoColumnDescriptor{descriptor});
+        constant_data->append_wkb(Slice(point));
+        auto constant_dst = ConstColumn::create(std::move(constant_data), 1);
+        ASSERT_OK(col->seek_to_first());
+        count = 1;
+        for (auto* dst : {static_cast<Column*>(wrong_crs_dst.get()), static_cast<Column*>(wrong_srid_dst.get()),
+                          static_cast<Column*>(binary_dst.get()), static_cast<Column*>(constant_dst.get())}) {
+            EXPECT_FALSE(down_cast<ScalarColumnIterator*>(col.get())->_geo_destination_matches(dst));
+            if ((descriptor == kGeographyStorageDescriptor && dst == constant_dst.get()) || run_all_geo_death_tests()) {
+                EXPECT_DEATH((void)col->next_batch(&count, dst), "GEO read destination descriptor mismatch");
+            }
         }
 #endif
     }
@@ -1344,6 +1505,153 @@ TEST_F(SegmentReaderWriterTest, TestCheckColumnUniqueIdUniqueness) {
             << "Expected InternalError, got: " << st.code() << ", message: " << st.message();
     EXPECT_EQ(st.message(), "Duplicate column id found in tablet schema")
             << "Error message should indicate duplicate column id in tablet schema.";
+}
+
+// Sum of mem_usage() over the segment's column readers, computed by walking them, as
+// Segment::_column_index_mem_usage() did before it kept a running total.
+static size_t walk_column_readers_mem_usage(const Segment& segment) {
+    size_t size = 0;
+    for (const auto& [uid, reader] : segment._column_readers) {
+        size += reader->mem_usage();
+    }
+    return size;
+}
+
+// Loads every index of |reader| and of its sub-column readers one at a time, and checks after each load that the
+// segment's running total still equals the walk.
+static void load_indexes_and_check_mem_usage(const Segment& segment, ColumnReader* reader,
+                                             const IndexReadOptions& opts) {
+    const std::vector<std::function<Status()>> loads{
+            [&] { return reader->load_ordinal_index(opts); },
+            [&] { return reader->_load_zonemap_index(opts); },
+            [&] { return reader->_load_bitmap_index(opts); },
+            [&] { return reader->_load_bloom_filter_index(opts); },
+    };
+    for (const auto& load : loads) {
+        ASSERT_OK(load());
+        EXPECT_EQ(walk_column_readers_mem_usage(segment), segment._column_index_mem_usage()) << reader->name();
+    }
+    if (reader->sub_readers() != nullptr) {
+        for (const auto& sub_reader : *reader->sub_readers()) {
+            load_indexes_and_check_mem_usage(segment, sub_reader.get(), opts);
+        }
+    }
+}
+
+// Segment::mem_usage() adds up what its column readers report instead of walking them on every call: the segment
+// counts a reader once when it takes it, and the reader reports each later change of its own mem_usage(). The total
+// must stay equal to the walk after the footer is opened, after a scan loads the ordinal indexes, and after every
+// other kind of index loads, sub-column readers included.
+TEST_F(SegmentReaderWriterTest, TestColumnReadersMemUsageFollowsIndexLoads) {
+    // k: INT key with a zone map, a bloom filter and a bitmap index; v: VARCHAR; a: ARRAY<INT>, whose ordinal
+    // indexes belong to its sub-column readers.
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(1024);
+    *schema_pb.add_column() =
+            create_int_key_pb(1, /*is_nullable=*/true, /*is_bf_column=*/true, /*has_bitmap_index=*/true);
+    ColumnPB* v = schema_pb.add_column();
+    v->set_unique_id(2);
+    v->set_name("v");
+    v->set_type("VARCHAR");
+    v->set_is_key(false);
+    v->set_is_nullable(true);
+    v->set_length(64);
+    v->set_aggregation("NONE");
+    ColumnPB* a = schema_pb.add_column();
+    a->set_unique_id(3);
+    a->set_name("a");
+    a->set_type("ARRAY");
+    a->set_is_key(false);
+    a->set_is_nullable(true);
+    a->set_length(24);
+    a->set_aggregation("NONE");
+    ColumnPB* element = a->add_children_columns();
+    element->set_unique_id(4);
+    element->set_name("element");
+    element->set_type("INT");
+    element->set_is_key(false);
+    element->set_is_nullable(true);
+    element->set_length(4);
+    element->set_aggregation("NONE");
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    constexpr size_t kRows = 4096;
+    const std::string file_name = kSegmentDir + "/column_readers_mem_usage";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        SegmentWriterOptions opts;
+        SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+        ASSERT_OK(writer.init());
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), kRows);
+        auto cols = chunk->columns();
+        for (size_t i = 0; i < kRows; ++i) {
+            const auto row = static_cast<int32_t>(i);
+            cols[0]->as_mutable_ptr()->append_datum(Datum(row));
+            const std::string value = strings::Substitute("value_$0", row % 97);
+            cols[1]->as_mutable_ptr()->append_datum(Datum(Slice(value)));
+            cols[2]->as_mutable_ptr()->append_datum(Datum(DatumArray{Datum(row), Datum(row + 1)}));
+        }
+        ASSERT_OK(writer.append_chunk(*chunk));
+        uint64_t file_size = 0, index_size = 0, footer_position = 0;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    }
+
+    ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{file_name}, 0, tablet_schema));
+    ASSERT_EQ(kRows, segment->num_rows());
+    ASSERT_EQ(3, segment->_column_readers.size());
+    ASSERT_NE(nullptr, segment->column_with_uid(3)->sub_readers());
+
+    const size_t opened = walk_column_readers_mem_usage(*segment);
+    EXPECT_EQ(opened, segment->_column_index_mem_usage());
+    EXPECT_EQ(segment->_basic_info_mem_usage() + segment->_loaded_key_index_mem_usage.load() + opened,
+              segment->mem_usage());
+
+    // A full scan loads the ordinal indexes through the iterator init, with the cache size updated in batch mode.
+    {
+        auto schema = ChunkHelper::convert_schema(tablet_schema);
+        SegmentReadOptions read_opts;
+        read_opts.fs = _fs;
+        OlapReaderStatistics stats;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, read_opts));
+        auto read_chunk = ChunkFactory::new_chunk(schema, 1024);
+        size_t rows = 0;
+        while (true) {
+            read_chunk->reset();
+            auto st = iter->get_next(read_chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(st);
+            rows += read_chunk->num_rows();
+        }
+        ASSERT_EQ(kRows, rows);
+    }
+    EXPECT_TRUE(segment->column_with_uid(1)->has_loaded_ordinal_index());
+    EXPECT_TRUE(segment->column_with_uid(2)->has_loaded_ordinal_index());
+    const size_t scanned = walk_column_readers_mem_usage(*segment);
+    // Otherwise the check below would hold even if no reader reported its load.
+    EXPECT_NE(opened, scanned);
+    EXPECT_EQ(scanned, segment->_column_index_mem_usage());
+
+    // Then every index the scan did not need, such as k's zone map, bitmap index and bloom filter.
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    OlapReaderStatistics index_stats;
+    IndexReadOptions index_opts;
+    index_opts.read_file = rfile.get();
+    index_opts.stats = &index_stats;
+    for (const auto& [uid, reader] : segment->_column_readers) {
+        load_indexes_and_check_mem_usage(*segment, reader.get(), index_opts);
+    }
+    const auto* k = segment->column_with_uid(1);
+    EXPECT_TRUE(k->has_loaded_zone_map_index());
+    EXPECT_TRUE(k->_bitmap_index->loaded());
+    EXPECT_TRUE(k->_bloom_filter_index->loaded());
+    EXPECT_EQ(segment->_basic_info_mem_usage() + segment->_loaded_key_index_mem_usage.load() +
+                      walk_column_readers_mem_usage(*segment),
+              segment->mem_usage());
 }
 
 } // namespace starrocks

@@ -296,6 +296,12 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
         this.indexes = indexes;
     }
 
+    // The indexes the table has once this job finishes, or null when the job does not change them. The shadow tablets
+    // carry them from the start, while the table gets them only when the job finishes.
+    public List<Index> getIndexesAfterChange() {
+        return indexChange ? indexes : null;
+    }
+
     void setStartTime(long startTime) {
         this.startTime = startTime;
     }
@@ -387,7 +393,8 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
             rebuildMaterializedIndexMeta(orgIndexMeta, indexMeta);
         }
 
-        table.rebuildFullSchema();
+        // Once every shadow is registered, so a shadow MV binds to the base shadow whatever the order.
+        table.resolveSyncMvDefinitions();
     }
 
     @VisibleForTesting
@@ -524,6 +531,7 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
     @Override
     protected void onComputeResourceUnavailable() {
         super.onComputeResourceUnavailable();
+        cancelIfTaskNodeDropped(schemaChangeBatchTask);
         if (jobState != JobState.PENDING || createReplicaLatch == null) {
             return;
         }
@@ -917,9 +925,9 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
             if (task != null) {
                 throw new AlterCancelException(
                         "schema change task failed after try three times: " + task.getErrorMsg());
-            } else {
-                return;
             }
+            checkTaskNodesNotDropped(getOrCreateSchemaChangeBatchTask());
+            return;
         }
 
         try (AutoCloseableLock ignore = new AutoCloseableLock(dbId, List.of(tableId), LockType.WRITE)) {
@@ -1234,6 +1242,8 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
             } else if (jobState == JobState.FINISHED) {
                 table.onReload();
                 visualiseShadowIndex(table);
+                // The live path resolves in onReload after the promotion.
+                table.resolveSyncMvDefinitions();
             } else if (jobState == JobState.CANCELLED) {
                 // FORCE-cancel left BE with no-op tablet_metadata at commitVersion
                 // and the live path bumped partition.VisibleVersion to match.

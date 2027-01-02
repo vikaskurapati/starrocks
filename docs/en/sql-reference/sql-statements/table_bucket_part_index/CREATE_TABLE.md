@@ -192,6 +192,32 @@ Specific column information, such as types and ranges:
 - HLL (1~16385 bytes): For HLL type, there's no need to specify length or default value. The length will be controlled within the system according to data aggregation. HLL column can only be queried or used by [hll_union_agg](../../sql-functions/aggregate-functions/hll_union_agg.md), [Hll_cardinality](../../sql-functions/scalar-functions/hll_cardinality.md), and [hll_hash](../../sql-functions/scalar-functions/hll_hash.md).
 - BITMAP: Bitmap type does not require specified length or default value. It represents a set of unsigned bigint numbers. The largest element could be up to 2^64 - 1.
 
+#### Experimental native GEO columns
+
+On an isolated shared-nothing or shared-data OLAP test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` in `fe.conf` before starting the FE. Use compatible FE and BE or CN builds. For examples of writing native GEO values with `INSERT VALUES` and `INSERT SELECT`, see [INSERT](../loading_unloading/INSERT.md). Storage lifecycle and mixed-version compatibility remain outside the scope of this experimental feature.
+
+Scalar native GEO value columns in permanent and temporary internal OLAP `DUPLICATE KEY` and `UNIQUE KEY` tables support `NULL` and `NOT NULL`. Omit the modifier to allow NULL. Only nullable GEO columns accept `DEFAULT NULL`. Declare a `NOT NULL` GEO column without a default. `GEOGRAPHY` uses spherical edges and `OGC:CRS84`. `GEOMETRY('<CRS>')` uses planar edges and stores the explicit CRS identifier in ASCII uppercase. GEO columns cannot be keys, sort, partition or distribution columns, indexed columns (including bloom filters), or generated columns. For nullable GEO columns inferred by CTAS in Duplicate Key tables, see [CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#experimental-native-geo-columns). `CREATE TABLE LIKE` and nested GEO columns are unsupported.
+
+In `UNIQUE KEY` tables, GEO value columns use implicit `REPLACE`, like other value columns. A new row with the same key replaces the previous GEO value, including when the new value is SQL `NULL` or an empty geometry. Define these columns with `CREATE TABLE` or `CREATE TEMPORARY TABLE`. Unique Key CTAS and adding or modifying GEO columns through `ALTER TABLE` are unsupported.
+
+When creating a permanent or temporary internal OLAP `AGGREGATE KEY` table, declare each scalar GEO value column with `REPLACE` or `REPLACE_IF_NOT_NULL`. `REPLACE` supports `NOT NULL`. `REPLACE_IF_NOT_NULL` makes the column nullable even when it is declared `NOT NULL`. You can omit the default or specify `DEFAULT NULL` when the declaration allows NULL. An explicit `NOT NULL DEFAULT NULL` is rejected for either method. The usual Aggregate table rules for keys and distribution apply, including when StarRocks infers the aggregate key from the column definitions.
+
+For schema changes on native GEO columns in Duplicate Key and Aggregate Key tables, see [ALTER TABLE](./ALTER_TABLE.md#native-geo-columns-experimental).
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NOT NULL,
+    shape GEOMETRY('EpSg:03857') NOT NULL,
+    custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
+For example, `EpSg:03857` is stored as `EPSG:03857` with SRID 3857, and `Local:City` as `LOCAL:CITY` without an SRID. `EPSG:03857` and `EPSG:3857` are distinct identifiers, as are `EPSG:4326` and `OGC:CRS84`.
+
 ### `agg_type`
 
 Aggregation type. If not specified, this column is a key column.
@@ -1010,6 +1036,8 @@ PROPERTIES (
 - `flat_json.column.max` (Optional): The maximum number of sub-fields that can be extracted by Flat JSON. This parameter takes effect only when `flat_json.enable` is set to `true`. Default value: `100`.
 
 ### Target tablet size of a range-distributed table
+
+This property is supported from v4.2.1 onwards.
 
 *Available only on range-distributed tables*
 

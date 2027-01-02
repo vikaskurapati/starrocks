@@ -15,6 +15,7 @@
 package com.starrocks.connector.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.Lists;
@@ -27,7 +28,6 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
-import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.ConnectorScanRangeSource;
 import com.starrocks.connector.PartitionUtil;
@@ -42,6 +42,7 @@ import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.proto.PScanRuntimeFilterSummary;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.NullLiteral;
@@ -57,6 +58,7 @@ import com.starrocks.thrift.TParquetEncryptionInfo;
 import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
@@ -85,8 +87,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -106,6 +106,7 @@ import static com.starrocks.catalog.IcebergTable.FILE_PATH;
 import static com.starrocks.catalog.IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER;
 import static com.starrocks.catalog.IcebergTable.PARTITION_KEY;
 import static com.starrocks.catalog.IcebergTable.ROW_ID;
+import static com.starrocks.catalog.IcebergTable.SAMPLE_WEIGHT;
 import static com.starrocks.catalog.IcebergTable.SPEC_ID;
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
 import static com.starrocks.connector.iceberg.IcebergUtil.checkFileFormatSupportedDelete;
@@ -119,6 +120,8 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final IcebergMORParams morParams;
     private final Optional<List<BucketProperty>> bucketProperties;
     private final RemoteFileInfoSource remoteFileInfoSource;
+    // The first pull of the source, started on another thread by startPlanningAhead(); waited for before any use.
+    private volatile IcebergPlanningAhead planningAhead;
 
     // specId, StructLikeWrapper -> partitionId
     private final Map<Pair<Integer, StructLikeWrapper>, Long> partitionKeyToId = Maps.newHashMap();
@@ -144,6 +147,8 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final List<Integer> extendedColumnSlotIds = new ArrayList<>();
     // index -> field pos & bucket num
     private final List<Pair<Integer, Integer>> bucketInfo = new ArrayList<>();
+    // built once, by the first scan range that asks for the file shuffle key
+    private IcebergFileShuffleKey fileShuffleKey;
 
     private final Set<DataFile> scannedDataFiles;
     private final Set<DeleteFile> appliedPosDeleteFiles;
@@ -204,15 +209,44 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
         this.appliedEqualDeleteFiles.clear();
     }
 
+    /**
+     * Starts the file planning of this scan on another thread, so that it overlaps the planning of the other scans
+     * of the query. Every later use of the source first waits for it.
+     */
+    public void startPlanningAhead() {
+        if (planningAhead == null) {
+            // published before it is scheduled, so a concurrent close always finds it and waits for the pull
+            IcebergPlanningAhead ahead = IcebergPlanningAhead.create(remoteFileInfoSource);
+            planningAhead = ahead;
+            ahead.submit();
+        }
+    }
+
+    // The handle stays published until the pull ahead has finished, so a concurrent close (query cancellation)
+    // also waits for it instead of closing the source under the pull.
+    private void awaitPlanningAhead() {
+        IcebergPlanningAhead ahead = planningAhead;
+        if (ahead != null) {
+            ahead.await();
+            planningAhead = null;
+        }
+    }
+
     @Override
     public boolean sourceHasMoreOutput() {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.hasMoreOutput")) {
+            awaitPlanningAhead();
             return remoteFileInfoSource.hasMoreOutput();
         }
     }
 
     @Override
     public void close() {
+        try {
+            awaitPlanningAhead();
+        } catch (RuntimeException e) {
+            LOG.warn("Iceberg planning ahead failed before close", e);
+        }
         AtomicBoolean finished = new AtomicBoolean(false);
         CompletableFuture.delayedExecutor(CLOSE_WARN_DELAY_SECONDS, TimeUnit.SECONDS).execute(() -> {
             if (!finished.get()) {
@@ -606,6 +640,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
         Map<Integer, TExpr> extendedColumns = new HashMap<>();
         Long firstRowId = task.file() == null ? null : task.file().firstRowId();
         Long dataSequenceNumber = file.dataSequenceNumber();
+        Map<String, LiteralExpr> fileShuffleKeyValues = null;
         for (SlotDescriptor slot : slots) {
             String name = slot.getColumn().getName();
             // _row_id is handled as a reserved field in BE (not an extended column).
@@ -636,6 +671,19 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                 setExtendedColumns(slot, extendedColumns, value);
             } else if (name.equalsIgnoreCase(FILE_PATH)) {
                 value = LiteralExprFactory.create(file.location(), StringType.STRING);
+                setExtendedColumns(slot, extendedColumns, value);
+            } else if (name.equalsIgnoreCase(SAMPLE_WEIGHT)) {
+                value = new FloatLiteral(IcebergSampledScanTask.weightOf(task), FloatType.DOUBLE);
+                setExtendedColumns(slot, extendedColumns, value);
+            } else if (IcebergFileShuffleKey.isFileShuffleKeyColumn(name, table.getNativeTable().schema())) {
+                if (fileShuffleKeyValues == null) {
+                    if (fileShuffleKey == null) {
+                        fileShuffleKey = new IcebergFileShuffleKey(table);
+                    }
+                    fileShuffleKeyValues = fileShuffleKey.buildKeyValues(file);
+                }
+                value = fileShuffleKeyValues.get(name);
+                Preconditions.checkState(value != null, "no value for Iceberg file shuffle key column %s", name);
                 setExtendedColumns(slot, extendedColumns, value);
             }
         }
@@ -899,8 +947,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                 if (value == null) {
                     partitionValue = "null";
                 } else {
-                    partitionValue = ChronoUnit.MICROS.addTo(Instant.ofEpochSecond(0).atZone(
-                            TimeUtils.getTimeZone().toZoneId()), value).toLocalDateTime().toString();
+                    partitionValue = IcebergUtil.timestampTzPartitionValueToLocalString(value);
                 }
             } else {
                 partitionValue = field.transform().toHumanString(type, PartitionUtil.getPartitionValue(

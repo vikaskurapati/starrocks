@@ -427,15 +427,18 @@ public:
         if constexpr (IsSlice<T>) {
             this->data(state).deserialize_and_merge(ctx->mem_pool(), (const uint8_t*)slice.data, slice.size);
         } else {
-            // slice size larger than `MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA`, means which is a hash set
-            // that's said, size of hash set serialization data should be larger than `MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA`
-            // otherwise this slice could be reinterpreted as a single value going be to inserted into hashset.
-            if (slice.size >= MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA) {
-                this->data(state).deserialize_and_merge((const uint8_t*)slice.data, slice.size);
-            } else {
+            // The slice is either the raw bytes of one key, written by convert_to_serialize_format(), or a serialized hash
+            // set. Only the size tells them apart, and a hash set never has the size of one key: with n > 0 keys it takes
+            // at least sizeof(size_t) + n * sizeof(T) bytes, and an empty one MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA bytes.
+            // Do not compare with that minimum instead: a DECIMAL256 key (32 bytes) is longer than it.
+            static_assert(sizeof(T) != MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA,
+                          "a raw key cannot be told from an empty serialized hash set");
+            if (slice.size == sizeof(T)) {
                 T key;
                 memcpy(&key, slice.data, sizeof(T));
                 this->data(state).update(ctx->mem_pool(), key);
+            } else {
+                this->data(state).deserialize_and_merge((const uint8_t*)slice.data, slice.size);
             }
         }
     }
@@ -687,19 +690,26 @@ static constexpr bool enable_bit_avg(const int bits) {
     return (bits & COMPUTE_AVG_BIT) != 0;
 }
 
+// The types that fused_multi_distinct can sum. lt_is_numeric does not cover the legacy DECIMALV2.
+template <LogicalType LT>
+inline constexpr bool is_fused_distinct_summable = lt_is_numeric<LT> || lt_is_decimalv2<LT>;
+
 template <LogicalType LT, LogicalType SumLT, int compute_bits,
           template <LogicalType X, LogicalType Y, bool, typename = guard::Guard> class TDistinctAggState,
           typename T = RunTimeCppType<LT>>
 struct TFusedMultiDistinctFunction final
-        : public AggregateFunctionBatchHelper<
-                  TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
+        : public UnaryAggregateFunctionBatchHelper<
+                  LT, TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
                   TFusedMultiDistinctFunction<LT, SumLT, compute_bits, TDistinctAggState, T>> {
-    using State = TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>;
+    using State = TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>;
     using InputColumn = RunTimeColumnType<LT>;
     using SumColumn = RunTimeColumnType<SumLT>;
     static constexpr auto AvgLT = AvgResultLT<LT>;
     using AvgColumn = RunTimeColumnType<AvgLT>;
     using AvgCppType = RunTimeCppType<AvgLT>;
+
+    // The struct itself is never NULL: a frame without non-NULL input has count 0, and only its sum and avg are NULL.
+    bool is_result_non_nullable() const override { return true; }
 
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr __restrict state) const override {
         this->data(state).reset();
@@ -715,24 +725,30 @@ struct TFusedMultiDistinctFunction final
             Column* count_data_col = const_cast<Column*>(ColumnHelper::get_data_column(count_column));
             auto* count_data_column = static_cast<Int64Column*>(count_data_col);
             const auto count = state_impl.distinct_count();
+            auto& count_data = count_data_column->get_data();
             for (auto i = start; i < end; ++i) {
-                count_data_column->get_data()[i] = count;
+                count_data[i] = count;
             }
         }
 
         // compute sum
-        if constexpr (lt_is_numeric<LT> && enable_bit_sum(compute_bits)) {
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_sum(compute_bits)) {
             auto* sum_column = struct_column->field_column_raw_ptr("sum").value();
-            Column* sum_data_col = const_cast<Column*>(ColumnHelper::get_data_column(sum_column));
-            auto* sum_data_column = static_cast<SumColumn*>(sum_data_col);
-            const auto sum = state_impl.sum;
-            for (auto i = start; i < end; ++i) {
-                sum_data_column->get_data()[i] = sum;
+            if (state_impl.distinct_count() == 0) {
+                _set_nulls(sum_column, start, end);
+            } else {
+                Column* sum_data_col = const_cast<Column*>(ColumnHelper::get_data_column(sum_column));
+                auto* sum_data_column = static_cast<SumColumn*>(sum_data_col);
+                const auto sum = state_impl.sum;
+                auto& sum_data = sum_data_column->get_data();
+                for (auto i = start; i < end; ++i) {
+                    sum_data[i] = sum;
+                }
             }
         }
 
         // compute avg
-        if constexpr (lt_is_numeric<LT> && enable_bit_avg(compute_bits)) {
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_avg(compute_bits)) {
             auto* avg_column = struct_column->field_column_raw_ptr("avg").value();
             Column* avg_data_col = const_cast<Column*>(ColumnHelper::get_data_column(avg_column));
             auto* avg_data_column = static_cast<AvgColumn*>(avg_data_col);
@@ -740,12 +756,7 @@ struct TFusedMultiDistinctFunction final
             const auto count = state_impl.distinct_count();
 
             if (count == 0) {
-                DCHECK(avg_column->is_nullable());
-                auto* nullable_avg = down_cast<NullableColumn*>(avg_column);
-                auto& null_data = nullable_avg->null_column_data();
-                for (auto i = start; i < end; ++i) {
-                    null_data[i] = DATUM_NULL;
-                }
+                _set_nulls(avg_column, start, end);
                 return;
             }
 
@@ -756,17 +767,20 @@ struct TFusedMultiDistinctFunction final
                 static_assert(lt_is_decimal128<AvgLT> || lt_is_decimal256<AvgLT>,
                               "Result type of avg on decimal32/64/128/256 is decimal 128 or 256");
                 avg = decimal_div_integer<AvgCppType>(AvgCppType(sum), AvgCppType(count), ctx->get_arg_type(0)->scale);
+            } else if constexpr (lt_is_decimalv2<LT>) {
+                avg = sum / DecimalV2Value(count, 0);
             } else {
                 DCHECK(false) << "Invalid LogicalTypes for avg function";
             }
+            auto& avg_data = avg_data_column->get_data();
             for (auto i = start; i < end; ++i) {
-                avg_data_column->get_data()[i] = avg;
+                avg_data[i] = avg;
             }
         }
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr state, size_t row_num) const override {
-        this->data(state).update(ctx->mem_pool(), GetContainer<LT>::get_data(columns[0], row_num));
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr state, const auto& value) const {
+        this->data(state).update(ctx->mem_pool(), value);
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
@@ -795,6 +809,15 @@ struct TFusedMultiDistinctFunction final
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
         DCHECK(false) << "Shouldn't call this method for window function!";
+    }
+
+private:
+    static void _set_nulls(Column* column, size_t start, size_t end) {
+        DCHECK(column->is_nullable());
+        auto* nullable_column = down_cast<NullableColumn*>(column);
+        auto& null_data = nullable_column->null_column_data();
+        std::fill(null_data.begin() + start, null_data.begin() + end, DATUM_NULL);
+        nullable_column->set_has_null(true);
     }
 };
 

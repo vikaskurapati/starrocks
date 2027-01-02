@@ -101,10 +101,11 @@ public class BaseScalarOperatorShuttle extends ScalarOperatorVisitor<ScalarOpera
                     return new IsNullPredicateOperator(isNullPredicate.isNotNull(), childOps.get(0)); })
                 .put(LikePredicateOperator.class, (op, childOps) -> {
                     LikePredicateOperator like = (LikePredicateOperator) op;
-                    return new LikePredicateOperator(like.getLikeType(), childOps); })
+                    return like.withChildren(childOps); })
                 .put(CastOperator.class, (op, childOps) -> {
                     CastOperator cast = (CastOperator) op;
-                    return new CastOperator(cast.getType(), childOps.get(0), cast.isImplicit()); })
+                    return new CastOperator(cast.getType(), childOps.get(0), cast.isImplicit(),
+                            cast.keepsDecimalOverflow()); })
                 .put(CaseWhenOperator.class, (op, childOps) -> {
                     CaseWhenOperator caseWhen = (CaseWhenOperator) op;
                     ScalarOperator clonedCaseClause = null;

@@ -34,6 +34,7 @@
 
 package com.starrocks.load.routineload;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
@@ -78,6 +79,11 @@ import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.RoutineLoadOperation;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.RoutineLoadJobCorePB;
+import com.starrocks.persist.proto.RoutineLoadJobPB;
 import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DefaultCoordinator;
@@ -89,6 +95,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.ast.ColumnSeparator;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
 import com.starrocks.sql.ast.ImportColumnDesc;
@@ -105,6 +112,7 @@ import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TRoutineLoadJobInfo;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.AbstractTxnStateChangeCallback;
+import com.starrocks.transaction.DatabaseTransactionMgr;
 import com.starrocks.transaction.TransactionException;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
@@ -127,6 +135,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -152,6 +161,9 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
     public static final boolean DEFAULT_PAUSE_ON_FATAL_PARSE_ERROR = false;
 
     protected static final String STAR_STRING = "*";
+    // at most this much of a coordinated round's startup is taken off the wait before the next round, see
+    // shortRoundDelayMs
+    private static final long MAX_ROUND_STARTUP_MS = 1000;
 
     /*
                      +-----------------+
@@ -342,6 +354,19 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
     // save the latest 3 error log urls
     private Queue<String> errorLogUrls = EvictingQueue.create(3);
 
+    // what the rounds of the coordinated execution mode carry over to the next ones; runtime only
+    private final CoordinatedRoundState coordinatedRoundState = new CoordinatedRoundState();
+    // Whether a round of the job took its slots in the coordinated execution mode on this FE. The executors of such
+    // rounds may still hand their consumer group offsets on after a task that ran in the classic way, also after an
+    // ALTER switched the job to the classic mode, so the classic tasks record the offsets their BEs commit; see
+    // onClassicTaskCommitted. Runtime only: a new leader runs no executor of the old one.
+    private volatile boolean coordinatedRoundsStarted = false;
+    // The last coordinated round whose data is written while too many rounds waited to commit or to become visible
+    // for its next round to start, with the offsets that round starts from: it starts as soon as one of them commits
+    // or becomes visible, see resumeCoordinatedRounds. Guarded by the job lock.
+    private RoutineLoadTaskInfo waitingRound;
+    private Map<Integer, Long> waitingRoundNextOffsets;
+
     protected boolean isTypeRead = false;
 
     public void setTypeRead(boolean isTypeRead) {
@@ -461,6 +486,8 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         taskTimeoutSecond = stmt.getTaskTimeoutSecond();
         // remembers which settings were given under a descriptive name, to report them under that name
         jobProperties.putAll(stmt.getDescriptivePropertyValues());
+        // a new job always records its execution mode, so a later change of the default does not affect it
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, stmt.getExecutionMode().toPropertyValue());
 
         // set warehouse
         Map<String, String> prop = stmt.getJobProperties();
@@ -728,6 +755,44 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         return taskSchedIntervalS;
     }
 
+    public RoutineLoadExecutionMode getExecutionMode() {
+        return RoutineLoadExecutionMode.fromJobProperty(jobProperties.get(RoutineLoadExecutionMode.PROPERTY));
+    }
+
+    // the load interval in milliseconds, which keeps a sub-second load_interval of a coordinated job
+    public long getLoadIntervalMs() {
+        return RoutineLoadPropertyNames.durationMs(jobProperties, RoutineLoadPropertyNames.LOAD_INTERVAL,
+                taskSchedIntervalS);
+    }
+
+    // how long one round consumes at most, which keeps a sub-second max_consume_duration
+    public long getMaxConsumeDurationMs() {
+        return RoutineLoadPropertyNames.durationMs(jobProperties, RoutineLoadPropertyNames.MAX_CONSUME_DURATION,
+                taskConsumeSecond);
+    }
+
+    CoordinatedRoundState getCoordinatedRoundState() {
+        return coordinatedRoundState;
+    }
+
+    // called by a coordinated round once it took its slots, before its txn begins
+    void markCoordinatedRoundStarted() {
+        coordinatedRoundsStarted = true;
+    }
+
+    // The interval between two tasks of the classic execution mode. A job switched from the coordinated mode may keep
+    // a shorter interval, which the classic mode runs at its own minimum.
+    protected long getClassicTaskSchedIntervalMs() {
+        return Math.max(taskSchedIntervalS, RoutineLoadExecutionMode.CLASSIC.getMinLoadIntervalSecond()) * 1000;
+    }
+
+    // The interval in whole seconds that the job runs at, which SHOW ROUTINE LOAD and SHOW CREATE ROUTINE LOAD give: a
+    // classic job runs at least the classic minimum, also when it was switched from the coordinated mode.
+    private long getEffectiveTaskSchedIntervalS() {
+        return getExecutionMode() == RoutineLoadExecutionMode.COORDINATED ? taskSchedIntervalS
+                : getClassicTaskSchedIntervalMs() / 1000;
+    }
+
     public String getFormat() {
         String value = jobProperties.get(CreateRoutineLoadStmt.FORMAT);
         if (value == null) {
@@ -795,14 +860,15 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         try {
             List<RoutineLoadTaskInfo> runningTasks = new ArrayList<>(routineLoadTaskInfoList);
             for (RoutineLoadTaskInfo routineLoadTaskInfo : runningTasks) {
-                if (routineLoadTaskInfo.isRunningTimeout()) {
+                // a round executed in the coordinated way times out by itself and aborts its txn
+                if (!routineLoadTaskInfo.isExecutedCoordinated() && routineLoadTaskInfo.isRunningTimeout()) {
                     // here we simply discard the timeout task and create a new one.
                     // the corresponding txn will be aborted by txn manager.
                     // and after renew, the previous task is removed from routineLoadTaskInfoList,
                     // so task can no longer be committed successfully.
                     // the already committed task will not be handled here.
                     RoutineLoadTaskInfo newTask =
-                            unprotectRenewTask(System.currentTimeMillis() + taskSchedIntervalS * 1000,
+                            unprotectRenewTask(System.currentTimeMillis() + getClassicTaskSchedIntervalMs(),
                                     routineLoadTaskInfo);
                     GlobalStateMgr.getCurrentState().getRoutineLoadMgr()
                             .releaseBeTaskSlot(routineLoadTaskInfo.getWarehouseId(),
@@ -831,6 +897,30 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                     .anyMatch(entity -> entity.getId().equals(taskId));
         } finally {
             readUnlock();
+        }
+    }
+
+    /**
+     * Runs {@code action} under the job's write lock if {@code task} is still in this job's task list, and returns
+     * false without running it once the task has left the list.
+     * <p>
+     * The task scheduler hands a BE slot to a task, and gives back the slot of a task it failed to submit, through
+     * this. A task holds its slot while it is in the list, and the code that removes it from the list under this
+     * lock gives the slot back: clearTasks() when the job is paused, stopped or rescheduled, and the paths that
+     * renew the task. So a slot handed to a task that has left the list would never be given back, and giving back
+     * the slot of such a task would give it back twice.
+     */
+    boolean runIfTaskInJob(RoutineLoadTaskInfo task, Runnable action) {
+        writeLock();
+        try {
+            // clearTasks() reads the beId of the task objects in the list, so look for this very object
+            if (routineLoadTaskInfoList.stream().noneMatch(entity -> entity == task)) {
+                return false;
+            }
+            action.run();
+            return true;
+        } finally {
+            writeUnlock();
         }
     }
 
@@ -984,7 +1074,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         return acquireComputeResource();
     }
 
-    private Coordinator.Factory getCoordinatorFactory() {
+    Coordinator.Factory getCoordinatorFactory() {
         return new DefaultCoordinator.Factory();
     }
 
@@ -1003,11 +1093,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         TExecPlanFragmentParams planParams = null;
         StreamLoadTask streamLoadTask;
-        Locker locker = new Locker();
-        locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+        StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
+        info.setTxnId(txnId);
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, info.getColumnExprDescs(),
+                info.getWhereExpr(), -1);
         try {
-            StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
-            info.setTxnId(txnId);
 
             Coordinator coord = null;
             if (Config.enable_pipeline_routine_load && beId != RoutineLoadTaskInfo.INVALID_BE_ID) {
@@ -1075,6 +1165,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
             planParams.query_options.setLoad_job_type(TLoadJobType.ROUTINE_LOAD);
 
+            // Look up the txn before registering anything for the task: nothing unregisters what a failed plan
+            // registered, so a query registered before this check would keep its coordinator in QeProcessorImpl until
+            // the FE restarts. OlapTableSink found the txn while planning, but it can be gone by now: aborted, e.g. by
+            // its timeout while plan waited for the table lock, then removed by LoadLabelCleaner.
+            TransactionState txnState =
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
+            if (txnState == null) {
+                throw new StarRocksException("txn does not exist: " + txnId);
+            }
+
             // Register the task only after planning succeeded, so a plan failure (schema change in
             // flight, no available replica, pinned BE unavailable, ...) does not leave an orphan
             // StreamLoadTask registered in StreamLoadMgr.
@@ -1088,17 +1188,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
             QeProcessorImpl.INSTANCE.registerQuery(loadId, coord);
 
-            TransactionState txnState =
-                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
-            if (txnState == null) {
-                throw new StarRocksException("txn does not exist: " + txnId);
-            }
-
             planParams.setImport_label(txnState.getLabel());
             planParams.setDb_name(db.getFullName());
             planParams.setLoad_job_id(txnId);
         } finally {
-            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            locker.unlock();
         }
 
         // Register the task after releasing the table lock. addLoadTask waits for the StreamLoadMgr write lock, whose
@@ -1148,7 +1242,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
      */
     private void executeBeforeCheck(TransactionState txnState, TransactionStatus transactionStatus)
             throws TransactionException {
-        // this lock will be released in afterCommitted/afterAborted function if no exception thrown
+        // this lock will be released in afterCommitted, afterAborted or onStateTransformAbandoned if no exception thrown
         writeLock();
 
         // task already pass the checker
@@ -1166,6 +1260,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                                 + " while task " + txnState.getLabel() + " has been aborted.");
                     default:
                         break;
+                }
+            } else if (transactionStatus == TransactionStatus.COMMITTED) {
+                // A round that started from where the round before it stopped commits only after that round committed:
+                // committing first would move the progress past it, and lose its data if it then aborted.
+                RoutineLoadTaskInfo task = routineLoadTaskInfoOptional.get();
+                CompletableFuture<Boolean> previous = task.getPreviousRoundCommitted();
+                if (task.isRoundDoomed() || (previous != null && !Boolean.TRUE.equals(previous.getNow(null)))) {
+                    throw new TransactionException("txn " + txnState.getTransactionId()
+                            + " could not be committed while the routine load round before task "
+                            + txnState.getLabel() + " has not committed");
                 }
             }
             passCheck = true;
@@ -1194,6 +1298,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                 taskBeId = routineLoadTaskInfo.getBeId();
                 executeTaskOnTxnStatusChanged(routineLoadTaskInfo, txnState, TransactionStatus.COMMITTED, null);
                 routineLoadTaskInfo.afterCommitted(txnState);
+                if (routineLoadTaskInfo.isExecutedCoordinated()) {
+                    onCoordinatedRoundCommitted(routineLoadTaskInfo, txnState.getTransactionId());
+                } else if (coordinatedRoundsStarted) {
+                    onClassicTaskCommitted(txnState);
+                }
             }
             ++committedTaskNum;
             TableMetricsEntity entity = TableMetricsRegistry.getInstance().getMetricsEntity(tableId);
@@ -1218,6 +1327,218 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         }
     }
 
+    // A coordinated round whose next round did not start once its data was written creates the next one as soon as it
+    // commits, if the rounds committed before are all visible; otherwise when it becomes visible. A slow publish thus
+    // holds back new rounds instead of piling them up. The limits of CoordinatedRoundState.canStartNextRound apply only
+    // to starting a round: the rounds started already, up to MAX_UNCOMMITTED_ROUNDS + 1 of them, still commit when their
+    // data is written, also while more than MAX_INVISIBLE_ROUNDS committed rounds wait to become visible.
+    private void onCoordinatedRoundCommitted(RoutineLoadTaskInfo routineLoadTaskInfo, long txnId) {
+        // how the round went for the parallelism follows once its executor asked the source, see onCoordinatedRoundPaced
+        coordinatedRoundState.onRoundCommitted(txnId);
+        // A committed round becomes visible, so it counts as a finished load now, as a load that FE commits through
+        // GlobalTransactionMgr.commitPreparedTransaction does: neither a stop of the job, after which its callbacks
+        // are gone, nor a new leader loses the count.
+        if (MetricRepo.hasInit) {
+            MetricRepo.COUNTER_LOAD_FINISHED.increase(1L);
+        }
+        routineLoadTaskInfo.getRoundCommitted().complete(true);
+        resumeCoordinatedRounds();
+        if (routineLoadTaskInfo.getNextRound() != null) {
+            // the next round started when this one's data was written
+            return;
+        }
+        if (state == JobState.RUNNING && coordinatedRoundState.isOnlyCommittedTxn(txnId)) {
+            // Whether the source has more is asked only for the round created here: the commit runs under the table
+            // lock, which most commits, those whose next round started already, release sooner without it.
+            renewCoordinatedRound(routineLoadTaskInfo, isBehindAfter(routineLoadTaskInfo));
+        }
+    }
+
+    /**
+     * Called by a committed coordinated round, whose instances stopped consuming at {@code consumeEndMs}, once it knows
+     * whether the job caught up with its source, which it asks the source while it commits so as not to delay the
+     * commit. The parallelism and the length of the next rounds follow; a round that could not tell counts neither
+     * way. A round that was taken as caught up when its data was written started its next round a window after it, see
+     * shortRoundDelayMs: if the source holds more after all, that round is due now.
+     */
+    void onCoordinatedRoundPaced(RoutineLoadTaskInfo round, long consumeEndMs) {
+        Boolean caughtUp = round.getCaughtUpAfterRound();
+        coordinatedRoundState.onRoundCatchUp(caughtUp, consumeEndMs);
+        if (caughtUp == null) {
+            return;
+        }
+        coordinatedRoundState.onRoundPaced(caughtUp, round.isFarBehindAfterRound(), round.getRoundRowsPerSecond(),
+                round.getRoundBytesPerSecond());
+        RoutineLoadTaskInfo next = round.getNextRound();
+        if (!caughtUp && next != null) {
+            next.advanceTimeToExecute(System.currentTimeMillis());
+        }
+    }
+
+    /**
+     * Called by a coordinated round once its instances finished and its data is written, before it commits: starts the
+     * next round from where this one stopped, so that it consumes while this one waits to commit, unless too many
+     * rounds wait already, in which case the next round starts as soon as one of them commits or becomes visible. The
+     * rounds commit in their order, and a round aborts with the one before it.
+     */
+    void onCoordinatedRoundWritten(RoutineLoadTaskInfo round, Map<Integer, Long> nextOffsets) {
+        writeLock();
+        try {
+            // A round the job dropped meanwhile, by a pause, a reschedule, a leader change or the txn manager aborting
+            // its txn, can no longer commit: nothing would take it out of the rounds that wait to commit again, and
+            // the next rounds would find the pipeline full.
+            if (state != JobState.RUNNING || !routineLoadTaskInfoList.contains(round)) {
+                return;
+            }
+            coordinatedRoundState.onRoundWritten(round.getTxnId());
+            if (round.isRoundDoomed() || round.getNextRound() != null) {
+                return;
+            }
+            if (!coordinatedRoundState.canStartNextRound()) {
+                waitingRound = round;
+                waitingRoundNextOffsets = nextOffsets;
+                return;
+            }
+            startNextRound(round, nextOffsets);
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    /**
+     * Starts the round after the round that waits for one, see waitingRound, once the rounds before it let it: when one
+     * of them committed or became visible. Without this, the next round would start only when the waiting round itself
+     * commits, after all the rounds before it, and the source would pile up meanwhile. Called under the write lock.
+     */
+    @VisibleForTesting
+    void resumeCoordinatedRounds() {
+        RoutineLoadTaskInfo round = waitingRound;
+        if (round == null) {
+            return;
+        }
+        if (state != JobState.RUNNING || round.isRoundDoomed() || round.getNextRound() != null
+                || !routineLoadTaskInfoList.contains(round)) {
+            clearWaitingRound();
+            return;
+        }
+        if (!coordinatedRoundState.canStartNextRound()) {
+            return;
+        }
+        Map<Integer, Long> nextOffsets = waitingRoundNextOffsets;
+        clearWaitingRound();
+        startNextRound(round, nextOffsets);
+    }
+
+    private void clearWaitingRound() {
+        waitingRound = null;
+        waitingRoundNextOffsets = null;
+    }
+
+    /**
+     * Starts the round after {@code round} from {@code nextOffsets}; called under the write lock. While the job is
+     * behind, the next round starts at once, or a window after a short round, see shortRoundDelayMs, without waiting
+     * for the source to show new data; once caught up, after the load interval, when it checks for new data, or after
+     * the backoff of consecutive failures.
+     */
+    private void startNextRound(RoutineLoadTaskInfo round, Map<Integer, Long> nextOffsets) {
+        // The committed progress may not cover the round yet, so whether the source has more data is measured from
+        // where the next round starts.
+        boolean hasMoreData = !round.isRoundReachedEnd() || hasMoreDataBeyond(round, nextOffsets);
+        long delayMs = hasMoreData ? shortRoundDelayMs(round)
+                : coordinatedRoundState.getEffectiveIntervalMs(getLoadIntervalMs(), getMaxConsumeDurationMs());
+        RoutineLoadTaskInfo next = unprotectStartNextRound(System.currentTimeMillis() + delayMs, round, nextOffsets);
+        next.setBehindSource(hasMoreData);
+        GlobalStateMgr.getCurrentState().getRoutineLoadTaskScheduler().addTaskInQueue(next);
+    }
+
+    /**
+     * Creates the round that starts from where {@code round} stopped, at {@code nextOffsets} for the partitions it
+     * consumed, links it to {@code round} and adds it to the job, keeping {@code round} until it commits.
+     */
+    RoutineLoadTaskInfo unprotectStartNextRound(long timeToExecuteMs, RoutineLoadTaskInfo round,
+                                                Map<Integer, Long> nextOffsets) {
+        throw new UnsupportedOperationException("only a Kafka routine load job runs coordinated rounds");
+    }
+
+    /**
+     * Creates the round that tries {@code aborted} again from where it began, after {@code previous}, the round it
+     * started from, which has not committed yet; called under the write lock. It takes the place of {@code aborted}
+     * as the round that started from {@code previous}, so that it commits after it, and aborts with it.
+     */
+    RoutineLoadTaskInfo unprotectRetryRound(long timeToExecuteMs, RoutineLoadTaskInfo previous,
+                                            RoutineLoadTaskInfo aborted) {
+        throw new UnsupportedOperationException("only a Kafka routine load job runs coordinated rounds");
+    }
+
+    // The round that {@code round} started from, while it is in the job and has neither committed nor aborted; null
+    // when there is no such round.
+    private RoutineLoadTaskInfo findPendingPreviousRound(RoutineLoadTaskInfo round) {
+        CompletableFuture<Boolean> previous = round.getPreviousRoundCommitted();
+        if (previous == null || previous.isDone()) {
+            return null;
+        }
+        for (RoutineLoadTaskInfo task : routineLoadTaskInfoList) {
+            if (task.getRoundCommitted() == previous) {
+                return task;
+            }
+        }
+        return null;
+    }
+
+    // whether the cached latest offsets of the source are beyond where the round after {@code round} starts
+    boolean hasMoreDataBeyond(RoutineLoadTaskInfo round, Map<Integer, Long> nextOffsets) {
+        return false;
+    }
+
+    // Whether the job is behind after a round: the round stopped at its consume time or size limit with data left, or
+    // the cached latest offsets of the source are beyond the progress. The cache alone would miss what arrived while
+    // the round consumed, since it is refreshed when a round is scheduled.
+    private boolean isBehindAfter(RoutineLoadTaskInfo round) {
+        return !round.isRoundReachedEnd() || hasMoreDataToConsume();
+    }
+
+    /**
+     * Returns how long the round after {@code round} waits while the source has more data: a round that consumed only
+     * about as long as a window's data takes and left the job caught up is followed a window after it started, so that
+     * the rounds commit as often as with whole windows; otherwise the next round starts at once, also after a round
+     * shortened for the ingestion slowdown of the target table.
+     */
+    private long shortRoundDelayMs(RoutineLoadTaskInfo round) {
+        if (!round.isRoundDrainSized() || round.getRoundStartMs() <= 0
+                || !Boolean.TRUE.equals(round.getCaughtUpAfterRound())) {
+            return 0;
+        }
+        // the next round is due a window after this one started consuming, less the time this one took from being due
+        // to consuming (scheduling, its transaction and its plan), which the next one takes too
+        long startupMs = round.getTimeToExecuteMs() > 0
+                ? Math.min(MAX_ROUND_STARTUP_MS, Math.max(0, round.getRoundStartMs() - round.getTimeToExecuteMs())) : 0;
+        return Math.max(0, round.getRoundStartMs() + getMaxConsumeDurationMs() - startupMs
+                - System.currentTimeMillis());
+    }
+
+    private void renewCoordinatedRound(RoutineLoadTaskInfo routineLoadTaskInfo, boolean hasMoreData) {
+        if (routineLoadTaskInfo == waitingRound) {
+            // the renewed round is the one it waited to start
+            clearWaitingRound();
+        }
+        long delayMs = hasMoreData ? shortRoundDelayMs(routineLoadTaskInfo)
+                : coordinatedRoundState.getEffectiveIntervalMs(getLoadIntervalMs(), getMaxConsumeDurationMs());
+        RoutineLoadTaskInfo newRoutineLoadTaskInfo =
+                unprotectRenewTask(System.currentTimeMillis() + delayMs, routineLoadTaskInfo);
+        newRoutineLoadTaskInfo.setBehindSource(hasMoreData);
+        GlobalStateMgr.getCurrentState().getRoutineLoadTaskScheduler().addTaskInQueue(newRoutineLoadTaskInfo);
+    }
+
+    // whether the cached latest offsets of the source are beyond the progress
+    boolean hasMoreDataToConsume() {
+        return false;
+    }
+
+    // Called under the job lock when a task that ran in the classic way committed, once the job ran coordinated rounds
+    // on this FE, whose executors may still hand on what they consumed.
+    void onClassicTaskCommitted(TransactionState txnState) {
+    }
+
     @Override
     public void replayOnCommitted(TransactionState txnState) {
         Preconditions.checkNotNull(txnState.getTxnCommitAttachment(), txnState);
@@ -1238,6 +1559,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
     public void afterVisible(TransactionState txnState) {
         writeLock();
         try {
+            coordinatedRoundState.onTxnVisible(txnState.getTransactionId());
             if (state != JobState.RUNNING) {
                 // job is not running, nothing need to be done
                 return;
@@ -1287,6 +1609,18 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                         "this should not happen", txnState.getTransactionId(), routineLoadTaskInfo.getLabel());
             }
 
+            if (routineLoadTaskInfo.isExecutedCoordinated()) {
+                resumeCoordinatedRounds();
+                if (routineLoadTaskInfo.getNextRound() != null) {
+                    // the next round started from it already
+                    routineLoadTaskInfoList.remove(routineLoadTaskInfo);
+                    return;
+                }
+                // a coordinated round that waited for the rounds committed before it; its slots are released
+                renewCoordinatedRound(routineLoadTaskInfo, isBehindAfter(routineLoadTaskInfo));
+                return;
+            }
+
             // create new task
             long timeToExecuteMs;
             RLTaskTxnCommitAttachment rlTaskTxnCommitAttachment =
@@ -1296,7 +1630,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             if (!routineLoadTaskInfo.isProgressKeepUp(rlTaskTxnCommitAttachment.getProgress())) {
                 timeToExecuteMs = System.currentTimeMillis();
             } else {
-                timeToExecuteMs = System.currentTimeMillis() + taskSchedIntervalS * 1000;
+                timeToExecuteMs = System.currentTimeMillis() + getClassicTaskSchedIntervalMs();
             }
             RoutineLoadTaskInfo newRoutineLoadTaskInfo = unprotectRenewTask(timeToExecuteMs, routineLoadTaskInfo);
             GlobalStateMgr.getCurrentState().getRoutineLoadMgr().
@@ -1348,7 +1682,9 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             routineLoadTaskInfo.afterAborted(txnState, txnStatusChangeReasonString);
             ++abortedTaskNum;
             entity.counterRoutineLoadAbortedTasksTotal.increase(1L);
-            setOtherMsg(txnStatusChangeReasonString);
+            if (!CoordinatedRoundExecutor.NO_DATA_CONSUMED.equals(txnStatusChangeReasonString)) {
+                setOtherMsg(txnStatusChangeReasonString);
+            }
             TxnStatusChangeReason txnStatusChangeReason = null;
             if (txnStatusChangeReasonString != null) {
                 txnStatusChangeReason =
@@ -1396,6 +1732,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             writeUnlock();
             LOG.debug("unlock write lock of routine load job after aborted: {}", id);
         }
+    }
+
+    // the transaction gave up the change that beforeCommitted or beforeAborted locked the job for, or the job was
+    // stopped and left the callback registry meanwhile, so neither afterCommitted nor afterAborted will run to release
+    // the lock
+    @Override
+    public void onStateTransformAbandoned(TransactionState txnState, TransactionStatus targetStatus) {
+        // this lock is locked in executeBeforeCheck function
+        writeUnlock();
+        LOG.debug("unlock write lock of routine load job after abandoned change to {}: {}", targetStatus, id);
     }
 
     @Override
@@ -1476,12 +1822,56 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
         if (state == JobState.RUNNING) {
             if (txnStatus == TransactionStatus.ABORTED) {
-                RoutineLoadTaskInfo newRoutineLoadTaskInfo = unprotectRenewTask(
-                        System.currentTimeMillis() + taskSchedIntervalS * 1000, routineLoadTaskInfo);
-                newRoutineLoadTaskInfo.setMsg("previous task aborted because of " + txnStatusChangeReasonStr, true);
-                GlobalStateMgr.getCurrentState().getRoutineLoadMgr()
-                        .releaseBeTaskSlot(routineLoadTaskInfo.getWarehouseId(),
-                                routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getBeId());
+                long delayMs;
+                boolean noData = CoordinatedRoundExecutor.NO_DATA_CONSUMED.equals(txnStatusChangeReasonStr);
+                if (routineLoadTaskInfo.isExecutedCoordinated()) {
+                    abortNextRounds(routineLoadTaskInfo, noData);
+                }
+                // With a sub-second interval a persistent error would be retried several times a second, so a failed
+                // round backs off, including when later rounds already began. A round that found no data is no failure,
+                // and neither is one aborted with the round before it, which counted already.
+                if (routineLoadTaskInfo.isExecutedCoordinated() && !noData && !routineLoadTaskInfo.isRoundDoomed()
+                        && !CoordinatedRoundExecutor.PREVIOUS_ROUND_ABORTED.equals(txnStatusChangeReasonStr)) {
+                    // a round that ran out of time, by its own deadline or by the transaction's, backs off less
+                    boolean timedOut = routineLoadTaskInfo.isRoundTimedOut()
+                            || DatabaseTransactionMgr.TXN_TIMEOUT_BY_MANAGER.equals(txnStatusChangeReasonStr);
+                    coordinatedRoundState.onRoundFailed(timedOut, routineLoadTaskInfo.getRoundConsumeMs());
+                }
+                if (!routineLoadTaskInfo.isExecutedCoordinated()) {
+                    // a coordinated round released its slots when its instances finished
+                    GlobalStateMgr.getCurrentState().getRoutineLoadMgr()
+                            .releaseBeTaskSlot(routineLoadTaskInfo.getWarehouseId(),
+                                    routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getBeId());
+                }
+                if (routineLoadTaskInfo.isRoundSuperseded()) {
+                    // An earlier abort already replaced this round and all the rounds that depend on it.
+                    routineLoadTaskInfoList.remove(routineLoadTaskInfo);
+                    return;
+                }
+                // The round before it may be written but not committed yet. The committed progress does not count that
+                // round, so starting the job over from it would load the data of that round twice once it commits:
+                // the round is tried again from where it began instead, after that round.
+                RoutineLoadTaskInfo pendingRound = findPendingPreviousRound(routineLoadTaskInfo);
+                if (routineLoadTaskInfo.isExecutedCoordinated()) {
+                    delayMs = coordinatedRoundState.getEffectiveIntervalMs(getLoadIntervalMs(), getMaxConsumeDurationMs());
+                } else {
+                    delayMs = getClassicTaskSchedIntervalMs();
+                }
+                RoutineLoadTaskInfo newRoutineLoadTaskInfo;
+                if (pendingRound != null) {
+                    newRoutineLoadTaskInfo = unprotectRetryRound(System.currentTimeMillis() + delayMs, pendingRound,
+                            routineLoadTaskInfo);
+                    // a round that found no data waits for new data, as a renewed one does
+                    newRoutineLoadTaskInfo.setBehindSource(!noData && routineLoadTaskInfo.isBehindSource());
+                    routineLoadTaskInfoList.remove(routineLoadTaskInfo);
+                } else {
+                    newRoutineLoadTaskInfo = unprotectRenewTask(System.currentTimeMillis() + delayMs,
+                            routineLoadTaskInfo);
+                }
+                if (!noData) {
+                    newRoutineLoadTaskInfo.setMsg("previous task aborted because of " + txnStatusChangeReasonStr,
+                            true);
+                }
                 GlobalStateMgr.getCurrentState().getRoutineLoadTaskScheduler().addTaskInQueue(newRoutineLoadTaskInfo);
                 LOG.warn(
                         "routine load task [job name {}, task id {}] aborted because of {}, remove old task and generate new one",
@@ -1489,6 +1879,30 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             } else if (txnStatus == TransactionStatus.COMMITTED) {
                 // this txn is just COMMITTED, create new task when the this txn is VISIBLE
                 // or if publish version task has some error, there will be lots of COMMITTED txns in GlobalTransactionMgr
+            }
+        }
+    }
+
+    /**
+     * The transaction of a coordinated round aborted: no later round that depends on it can commit. Under the job
+     * write lock, supersede and stop the entire suffix before any of its abort callbacks can run. The current callback
+     * alone creates the retry or restart; dependent callbacks only clean up, in any order.
+     */
+    private void abortNextRounds(RoutineLoadTaskInfo round, boolean noData) {
+        coordinatedRoundState.onRoundAborted(round.getTxnId(), !noData, System.currentTimeMillis());
+        if (round == waitingRound) {
+            // the job starts over from the committed progress instead
+            clearWaitingRound();
+        }
+        round.getRoundCommitted().complete(false);
+        for (RoutineLoadTaskInfo next = round.getNextRound(); next != null; next = next.getNextRound()) {
+            if (!routineLoadTaskInfoList.contains(next)) {
+                continue;
+            }
+            next.supersedeRound();
+            next.doomRound(CoordinatedRoundExecutor.PREVIOUS_ROUND_ABORTED);
+            if (next.getTxnId() == -1L) {
+                routineLoadTaskInfoList.remove(next);
             }
         }
     }
@@ -1666,7 +2080,14 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                         releaseBeTaskSlot(task.getWarehouseId(), task.getJobId(), task.getBeId());
             }
         }
+        for (RoutineLoadTaskInfo task : routineLoadTaskInfoList) {
+            // a round waiting for the one before it to commit stops waiting
+            task.getRoundCommitted().complete(false);
+        }
         routineLoadTaskInfoList.clear();
+        clearWaitingRound();
+        // a round still running cannot commit without its task; the job starts its rounds over when it resumes
+        coordinatedRoundState.reset();
     }
 
     /**
@@ -1914,18 +2335,22 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         }
         jobProperties.put("maxErrorNum", String.valueOf(maxErrorNum));
         jobProperties.put("maxFilterRatio", String.valueOf(maxFilterRatio));
-        jobProperties.put("maxBatchIntervalS", String.valueOf(taskSchedIntervalS));
+        jobProperties.put("maxBatchIntervalS", String.valueOf(getEffectiveTaskSchedIntervalS()));
         jobProperties.put("maxBatchRows", String.valueOf(maxBatchRows));
         jobProperties.put("currentTaskConcurrentNum", String.valueOf(currentTaskConcurrentNum));
         jobProperties.put("desireTaskConcurrentNum", String.valueOf(desireTaskConcurrentNum));
         jobProperties.put("taskConsumeSecond", String.valueOf(taskConsumeSecond));
         jobProperties.put("taskTimeoutSecond", String.valueOf(taskTimeoutSecond));
-        // A job with a setting given under a descriptive name also reports the settings in effect under the descriptive
-        // names, see RoutineLoadPropertyNames; the output of any other job stays as it was. A job runs durations in
-        // whole seconds.
-        if (RoutineLoadPropertyNames.hasDescriptiveValues(this.jobProperties)) {
-            jobProperties.put("loadInterval", taskSchedIntervalS + "s");
-            jobProperties.put("maxConsumeDuration", taskConsumeSecond + "s");
+        // A coordinated job, or one with a setting given under a descriptive name, also reports the settings in effect
+        // under the descriptive names, see RoutineLoadPropertyNames; the output of any other job stays as it was. The
+        // coordinated mode keeps the milliseconds of a duration, the classic mode runs whole seconds and at least its
+        // minimum interval.
+        boolean coordinated = getExecutionMode() == RoutineLoadExecutionMode.COORDINATED;
+        if (coordinated || RoutineLoadPropertyNames.hasDescriptiveValues(this.jobProperties)) {
+            jobProperties.put("loadInterval", RoutineLoadPropertyNames.formatDurationMs(
+                    coordinated ? getLoadIntervalMs() : getClassicTaskSchedIntervalMs()));
+            jobProperties.put("maxConsumeDuration", coordinated
+                    ? RoutineLoadPropertyNames.formatDurationMs(getMaxConsumeDurationMs()) : taskConsumeSecond + "s");
             jobProperties.put("loadTimeout", taskTimeoutSecond + "s");
             jobProperties.put("maxConcurrency", String.valueOf(desireTaskConcurrentNum));
             jobProperties.put("maxErrorRows", String.valueOf(maxErrorNum));
@@ -1940,9 +2365,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
     }
 
     // Emits a setting under the descriptive name when the user gave it that way, otherwise under the legacy name, so a
-    // job created with legacy names still produces a statement that an older FE accepts.
+    // job created with legacy names still produces a statement that an older FE accepts. A load_interval below the
+    // minimum of the mode the job runs in, kept from before an ALTER switched the mode, would fail the statement.
     private void appendAliasedPropertySql(StringBuilder sb, String descriptiveName, long legacyValue) {
-        String value = RoutineLoadPropertyNames.matchingDescriptiveValue(jobProperties, descriptiveName, legacyValue);
+        String value = RoutineLoadPropertyNames.matchingDescriptiveValue(jobProperties, descriptiveName, legacyValue,
+                getExecutionMode().getMinLoadIntervalMs());
         if (value != null) {
             sb.append("\"").append(descriptiveName).append("\"=\"").append(value).append("\",\n");
         } else {
@@ -1977,13 +2404,27 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
     public String jobPropertiesToSql() {
         StringBuilder sb = new StringBuilder();
         sb.append("(\n");
+        // A job created before execution modes existed has none, and its statement leaves it out to stay valid for older
+        // versions. When a new Kafka job that sets no mode would get another one on this FE, the statement gives the
+        // mode the job runs in, so that the job it creates runs as this one does.
+        String executionMode = jobProperties.get(RoutineLoadExecutionMode.PROPERTY);
+        if (executionMode == null && dataSourceType == LoadDataSourceType.KAFKA
+                && RoutineLoadExecutionMode.defaultForNewJob() != getExecutionMode()) {
+            executionMode = getExecutionMode().toPropertyValue();
+        }
+        if (executionMode != null) {
+            sb.append("\"").append(RoutineLoadExecutionMode.PROPERTY).append("\"=\"").append(executionMode)
+                    .append("\",\n");
+        }
         appendAliasedPropertySql(sb, RoutineLoadPropertyNames.MAX_CONCURRENCY, desireTaskConcurrentNum);
         appendAliasedPropertySql(sb, RoutineLoadPropertyNames.MAX_ERROR_ROWS, maxErrorNum);
 
         sb.append("\"").append(CreateRoutineLoadStmt.MAX_FILTER_RATIO_PROPERTY).append("\"=\"");
         sb.append(maxFilterRatio).append("\",\n");
 
-        appendAliasedPropertySql(sb, RoutineLoadPropertyNames.LOAD_INTERVAL, taskSchedIntervalS);
+        // A job switched to the classic mode with a shorter interval gets the interval it runs at, which the classic mode
+        // accepts; a load_interval below the classic minimum then no longer matches and is given under the legacy name.
+        appendAliasedPropertySql(sb, RoutineLoadPropertyNames.LOAD_INTERVAL, getEffectiveTaskSchedIntervalS());
         appendAliasedPropertySql(sb, RoutineLoadPropertyNames.ERROR_WINDOW_ROWS, maxBatchRows);
         appendAliasedPropertySql(sb, RoutineLoadPropertyNames.MAX_CONSUME_DURATION, taskConsumeSecond);
         appendAliasedPropertySql(sb, RoutineLoadPropertyNames.LOAD_TIMEOUT, taskTimeoutSecond);
@@ -2102,18 +2543,37 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
         writeLock();
         try {
+            // A RESUME since the caller checked the state may have created tasks already, which would keep what this
+            // ALTER changes, such as the execution mode, while SHOW reports the new values.
+            if (state != JobState.PAUSED) {
+                throw new DdlException("Only supports modification of PAUSED jobs");
+            }
+            if (jobProperties != null) {
+                // under the lock, so that another ALTER cannot change the execution mode after the check
+                checkAgainstExecutionMode(jobProperties);
+            }
+            final RoutineLoadDataSourceProperties completedProperties =
+                    dataSourceProperties == null ? null : completeDataSourceProperties(dataSourceProperties);
             AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(id,
-                    jobProperties, dataSourceProperties, originStatement);
+                    jobProperties, completedProperties, originStatement);
             GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(log,
-                    wal -> applyModifyJob(routineLoadDesc, jobProperties, dataSourceProperties));
+                    wal -> applyModifyJob(routineLoadDesc, jobProperties, completedProperties));
         } finally {
             writeUnlock();
         }
     }
 
-    private void applyModifyJob(RoutineLoadDesc routineLoadDesc,
-                                Map<String, String> jobProperties,
-                                RoutineLoadDataSourceProperties dataSourceProperties) {
+    // The data source properties for the journal record of an ALTER: what the statement gives, and what the record has to
+    // carry besides. The given ones belong to the statement and stay as they are. Called under the write lock, before the
+    // record is written.
+    protected RoutineLoadDataSourceProperties completeDataSourceProperties(
+            RoutineLoadDataSourceProperties dataSourceProperties) {
+        return dataSourceProperties;
+    }
+
+    protected void applyModifyJob(RoutineLoadDesc routineLoadDesc,
+                                  Map<String, String> jobProperties,
+                                  RoutineLoadDataSourceProperties dataSourceProperties) {
         if (routineLoadDesc != null) {
             setRoutineLoadDesc(routineLoadDesc);
             mergeLoadDescToOriginStatement(routineLoadDesc);
@@ -2233,6 +2693,22 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                     throw new DdlException("Warehouse " + warehouseName + " not exist");
                 }
             }
+        }
+    }
+
+    // The analyzer did not know the job: checks the change against the execution mode the job has after it. Called under
+    // the job's write lock.
+    private void checkAgainstExecutionMode(Map<String, String> jobProperties) throws DdlException {
+        RoutineLoadExecutionMode executionMode = jobProperties.containsKey(RoutineLoadExecutionMode.PROPERTY)
+                ? RoutineLoadExecutionMode.fromJobProperty(jobProperties.get(RoutineLoadExecutionMode.PROPERTY))
+                : getExecutionMode();
+        if (executionMode == RoutineLoadExecutionMode.COORDINATED && dataSourceType != LoadDataSourceType.KAFKA) {
+            throw new DdlException(RoutineLoadExecutionMode.PROPERTY + " coordinated supports only Kafka");
+        }
+        try {
+            RoutineLoadPropertyNames.checkLoadInterval(jobProperties, executionMode);
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
         }
     }
     // for ALTER ROUTINE LOAD
@@ -2380,5 +2856,208 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         if (streamLoadTask != null) {
             streamLoadTask.replayOnVisible(txnState);
         }
+    }
+
+    protected RoutineLoadJobCorePB toJobCoreProto() {
+        RoutineLoadJobCorePB.Builder builder = RoutineLoadJobCorePB.newBuilder();
+        builder.setId(id);
+        if (name != null) {
+            builder.setName(name);
+        }
+        builder.setDbId(dbId);
+        builder.setTableId(tableId);
+        builder.setDesireTaskConcurrentNum(desireTaskConcurrentNum);
+        if (state != null) {
+            builder.setState(RoutineLoadJobCorePB.State.valueOf(state.name()));
+        }
+        if (dataSourceType != null) {
+            builder.setDataSourceType(RoutineLoadJobCorePB.SourceType.valueOf(dataSourceType.name()));
+        }
+        builder.setMaxFilterRatio(maxFilterRatio);
+        builder.setMaxErrorNum(maxErrorNum);
+        if (jobProperties != null) {
+            builder.setJobProperties(ProtoMaps.toStringMapProto(jobProperties));
+        }
+        if (sessionVariables != null) {
+            builder.setSessionVariables(ProtoMaps.toStringMapProto(sessionVariables));
+        }
+        builder.setTaskSchedIntervalS(taskSchedIntervalS);
+        builder.setMaxBatchRows(maxBatchRows);
+        builder.setMaxBatchSizeBytes(maxBatchSizeBytes);
+        if (progress != null) {
+            builder.setProgress(progress.toProto());
+        }
+        if (timestampProgress != null) {
+            builder.setTimestampProgress(timestampProgress.toProto());
+        }
+        builder.setCreateTimestamp(createTimestamp);
+        builder.setPauseTimestamp(pauseTimestamp);
+        builder.setEndTimestamp(endTimestamp);
+        builder.setCurrentErrorRows(currentErrorRows);
+        builder.setCurrentTotalRows(currentTotalRows);
+        builder.setErrorRows(errorRows);
+        builder.setTotalRows(totalRows);
+        builder.setUnselectedRows(unselectedRows);
+        builder.setReceivedBytes(receivedBytes);
+        builder.setTotalTaskExcutionTimeMs(totalTaskExcutionTimeMs);
+        builder.setCommittedTaskNum(committedTaskNum);
+        builder.setAbortedTaskNum(abortedTaskNum);
+        builder.setTaskConsumeSecond(taskConsumeSecond);
+        builder.setTaskTimeoutSecond(taskTimeoutSecond);
+        if (origStmt != null) {
+            builder.setOrigStmt(origStmt.toProto());
+        }
+        builder.setWarehouseId(warehouseId);
+        if (computeResource != null) {
+            builder.setComputeResource(computeResource.toProto());
+        }
+        return builder.build();
+    }
+
+    protected void fillJobCoreFromProto(RoutineLoadJobCorePB pb) {
+        id = pb.getId();
+        if (pb.hasName()) {
+            name = pb.getName();
+        }
+        dbId = pb.getDbId();
+        tableId = pb.getTableId();
+        if (pb.hasDesireTaskConcurrentNum()) {
+            desireTaskConcurrentNum = pb.getDesireTaskConcurrentNum();
+        }
+        if (pb.hasState()) {
+            JobState fallback = pb.hasEndTimestamp() && pb.getEndTimestamp() >= 0
+                    ? JobState.CANCELLED : JobState.PAUSED;
+            state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), JobState.class, fallback);
+        }
+        if (pb.hasDataSourceType()) {
+            dataSourceType = ProtoEnums.fromProto(pb.getDataSourceType(), pb.getDataSourceTypeValue(),
+                    LoadDataSourceType.class, dataSourceType);
+        }
+        if (pb.hasMaxFilterRatio()) {
+            maxFilterRatio = pb.getMaxFilterRatio();
+        }
+        if (pb.hasMaxErrorNum()) {
+            maxErrorNum = pb.getMaxErrorNum();
+        }
+        if (pb.hasJobProperties()) {
+            jobProperties = new HashMap<>(pb.getJobProperties().getValuesMap());
+        }
+        if (pb.hasSessionVariables()) {
+            sessionVariables = new HashMap<>(pb.getSessionVariables().getValuesMap());
+        }
+        if (pb.hasTaskSchedIntervalS()) {
+            taskSchedIntervalS = pb.getTaskSchedIntervalS();
+        }
+        if (pb.hasMaxBatchRows()) {
+            maxBatchRows = pb.getMaxBatchRows();
+        }
+        if (pb.hasMaxBatchSizeBytes()) {
+            maxBatchSizeBytes = pb.getMaxBatchSizeBytes();
+        }
+        if (pb.hasProgress()) {
+            progress = RoutineLoadProgress.fromProto(pb.getProgress());
+        }
+        if (pb.hasTimestampProgress()) {
+            timestampProgress = RoutineLoadProgress.fromProto(pb.getTimestampProgress());
+        }
+        if (pb.hasCreateTimestamp()) {
+            createTimestamp = pb.getCreateTimestamp();
+        }
+        if (pb.hasPauseTimestamp()) {
+            pauseTimestamp = pb.getPauseTimestamp();
+        }
+        if (pb.hasEndTimestamp()) {
+            endTimestamp = pb.getEndTimestamp();
+        }
+        if (pb.hasCurrentErrorRows()) {
+            currentErrorRows = pb.getCurrentErrorRows();
+        }
+        if (pb.hasCurrentTotalRows()) {
+            currentTotalRows = pb.getCurrentTotalRows();
+        }
+        if (pb.hasErrorRows()) {
+            errorRows = pb.getErrorRows();
+        }
+        if (pb.hasTotalRows()) {
+            totalRows = pb.getTotalRows();
+        }
+        if (pb.hasUnselectedRows()) {
+            unselectedRows = pb.getUnselectedRows();
+        }
+        if (pb.hasReceivedBytes()) {
+            receivedBytes = pb.getReceivedBytes();
+        }
+        if (pb.hasTotalTaskExcutionTimeMs()) {
+            totalTaskExcutionTimeMs = pb.getTotalTaskExcutionTimeMs();
+        }
+        if (pb.hasCommittedTaskNum()) {
+            committedTaskNum = pb.getCommittedTaskNum();
+        }
+        if (pb.hasAbortedTaskNum()) {
+            abortedTaskNum = pb.getAbortedTaskNum();
+        }
+        if (pb.hasTaskConsumeSecond()) {
+            taskConsumeSecond = pb.getTaskConsumeSecond();
+        }
+        if (pb.hasTaskTimeoutSecond()) {
+            taskTimeoutSecond = pb.getTaskTimeoutSecond();
+        }
+        if (pb.hasOrigStmt()) {
+            origStmt = OriginStatementInfo.fromProto(pb.getOrigStmt());
+        }
+        if (pb.hasWarehouseId()) {
+            warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasComputeResource()) {
+            computeResource = ComputeResource.fromProto(pb.getComputeResource());
+        }
+    }
+
+    public RoutineLoadJobPB toProto() {
+        RoutineLoadJobPB.Builder builder = RoutineLoadJobPB.newBuilder().setCore(toJobCoreProto());
+        fillProtoVariant(builder);
+        return builder.build();
+    }
+
+    protected void fillProtoVariant(RoutineLoadJobPB.Builder builder) {
+        throw new IllegalStateException("cannot persist " + getClass().getName());
+    }
+
+    protected void fillFromVariantProto(RoutineLoadJobPB pb) {
+        throw new IllegalStateException("cannot persist " + getClass().getName());
+    }
+
+    public static RoutineLoadJob fromProto(RoutineLoadJobPB pb) {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        Preconditions.checkArgument(pb.hasCore(), "Missing core for %s routine load job", pb.getKind());
+        Preconditions.checkArgument(!pb.getCore().getName().isEmpty() && pb.getCore().hasState(),
+                "Missing name or state for routine load job %s", pb.getCore().getId());
+        RoutineLoadJob job;
+        switch (pb.getKind()) {
+            case KAFKA_ROUTINE_LOAD_JOB:
+                Preconditions.checkArgument(pb.hasKafka(), "Missing Kafka routine load job payload for job %s",
+                        pb.getCore().getId());
+                job = new KafkaRoutineLoadJob();
+                break;
+            case PULSAR_ROUTINE_LOAD_JOB:
+                Preconditions.checkArgument(pb.hasPulsar(), "Missing Pulsar routine load job payload for job %s",
+                        pb.getCore().getId());
+                job = new PulsarRoutineLoadJob();
+                break;
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+        LoadDataSourceType expectedType = job.dataSourceType;
+        job.fillJobCoreFromProto(pb.getCore());
+        Preconditions.checkArgument(job.dataSourceType == expectedType
+                        && (!pb.getCore().hasProgress() || job.progress.loadDataSourceType == expectedType)
+                        && (!pb.getCore().hasTimestampProgress()
+                        || job.timestampProgress.loadDataSourceType == expectedType),
+                "Incompatible progress or source for %s routine load job %s", pb.getKind(), job.id);
+        Preconditions.checkArgument(job.origStmt != null && job.origStmt.originStmt != null,
+                "Missing statement for routine load job %s", job.id);
+        job.fillFromVariantProto(pb);
+        job.setRoutineLoadDesc(CreateRoutineLoadStmt.getLoadDesc(job.origStmt, job.sessionVariables));
+        return job;
     }
 }

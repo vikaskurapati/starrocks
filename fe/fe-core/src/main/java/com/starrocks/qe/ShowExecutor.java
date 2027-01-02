@@ -1844,7 +1844,7 @@ public class ShowExecutor {
                     rows = ((SchemaChangeProcDir) procNodeI).fetchResultByFilter(statement.getFilterMap(),
                             statement.getOrderPairs(), statement.getLimitElement()).getRows();
                 } else if (procNodeI instanceof OptimizeProcDir) {
-                    rows = ((OptimizeProcDir) procNodeI).fetchResultByFilter(statement.getFilterMap(),
+                    rows = ((OptimizeProcDir) procNodeI).fetchResultByFilter(context, statement.getFilterMap(),
                             statement.getOrderPairs(), statement.getLimitElement()).getRows();
                 } else if (procNodeI instanceof RollupProcDir) {
                     rows = ((RollupProcDir) procNodeI).fetchResultByFilter(statement.getFilterMap(),
@@ -3378,6 +3378,11 @@ public class ShowExecutor {
             List<List<String>> rows = Lists.newArrayList();
             for (com.starrocks.context.ai.AIProvider provider : providers) {
                 if (matcher != null && !matcher.match(provider.getName())) {
+                    continue;
+                }
+                try {
+                    Authorizer.checkAnyActionOnAIProvider(context, provider.getName());
+                } catch (AccessDeniedException e) {
                     continue;
                 }
                 java.util.Map<String, String> masked = provider.getMaskedParams();

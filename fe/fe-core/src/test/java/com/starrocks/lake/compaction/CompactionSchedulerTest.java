@@ -80,7 +80,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 public class CompactionSchedulerTest {
     // Config.enable_metric_calculator is JVM-global; MetricRepo.init() schedules a fixed-rate timer
@@ -1264,6 +1266,91 @@ public class CompactionSchedulerTest {
         }
     }
 
+    /**
+     * The table's enable_tablet_write_log property travels on every CompactRequest, on the regular path and on each
+     * sub-request of an aggregate compaction, so that the CN records the compaction whatever its own config says.
+     */
+    @Test
+    public void testCompactRequestCarriesEnableTabletWriteLog() throws Exception {
+        long currentVersion = 1000L;
+        long txnId = 5000L;
+        Map<Long, List<Long>> beToTablets = new HashMap<>();
+        beToTablets.put(1001L, Lists.newArrayList(101L, 102L));
+        beToTablets.put(1002L, Lists.newArrayList(201L, 202L));
+        PartitionStatistics.CompactionPriority priority = PartitionStatistics.CompactionPriority.DEFAULT;
+
+        ComputeNode node1 = new ComputeNode(1001L, "192.168.0.1", 9040);
+        node1.setBrpcPort(9050);
+        ComputeNode node2 = new ComputeNode(1002L, "192.168.0.2", 9040);
+        node2.setBrpcPort(9050);
+        new Expectations() {
+            {
+                systemInfoService.getBackendOrComputeNode(1001L);
+                result = node1;
+                minTimes = 0;
+                systemInfoService.getBackendOrComputeNode(1002L);
+                result = node2;
+                minTimes = 0;
+            }
+        };
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return lakeService;
+            }
+        };
+        new MockUp<LakeAggregator>() {
+            @Mock
+            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
+                                                    java.util.Collection<ComputeNode> candidateNodes) {
+                return node1;
+            }
+        };
+
+        CompactionScheduler scheduler = new CompactionScheduler(new CompactionMgr(), systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        OlapTable mockTable = Mockito.mock(OlapTable.class);
+        Mockito.when(mockTable.getTableProperty()).thenReturn(new TableProperty(new HashMap<>()));
+        Mockito.when(mockTable.getBaseCompactionForbiddenTimeRanges()).thenReturn("");
+        Mockito.when(mockTable.enableTabletWriteLog()).thenReturn(true);
+
+        Method createTasks = CompactionScheduler.class.getDeclaredMethod("createCompactionTasks",
+                long.class, Map.class, long.class, boolean.class, PartitionStatistics.CompactionPriority.class, boolean.class,
+                OlapTable.class);
+        createTasks.setAccessible(true);
+        List<CompactionTask> tasks = (List<CompactionTask>) createTasks.invoke(scheduler, currentVersion, beToTablets,
+                txnId, false, priority, false, mockTable);
+        Field requestField = CompactionTask.class.getDeclaredField("request");
+        requestField.setAccessible(true);
+        Assertions.assertEquals(2, tasks.size());
+        for (CompactionTask task : tasks) {
+            Assertions.assertTrue(((CompactRequest) requestField.get(task)).enableTabletWriteLog);
+        }
+
+        Method createAggregateTask = CompactionScheduler.class.getDeclaredMethod("createAggregateCompactionTask",
+                long.class, Map.class, long.class, PartitionStatistics.CompactionPriority.class, boolean.class,
+                ComputeResource.class, long.class, OlapTable.class);
+        createAggregateTask.setAccessible(true);
+        CompactionTask aggregateTask = (CompactionTask) createAggregateTask.invoke(scheduler, currentVersion,
+                beToTablets, txnId, priority, false, WarehouseManager.DEFAULT_RESOURCE, 99L, mockTable);
+        Field aggRequestField = AggregateCompactionTask.class.getDeclaredField("request");
+        aggRequestField.setAccessible(true);
+        AggregateCompactRequest aggRequest = (AggregateCompactRequest) aggRequestField.get(aggregateTask);
+        Assertions.assertEquals(2, aggRequest.requests.size());
+        for (CompactRequest req : aggRequest.requests) {
+            Assertions.assertTrue(req.enableTabletWriteLog);
+        }
+
+        // A table that did not set the property leaves the CN to its own config.
+        Mockito.when(mockTable.enableTabletWriteLog()).thenReturn(false);
+        tasks = (List<CompactionTask>) createTasks.invoke(scheduler, currentVersion, beToTablets, txnId, false,
+                priority, false, mockTable);
+        for (CompactionTask task : tasks) {
+            Assertions.assertFalse(((CompactRequest) requestField.get(task)).enableTabletWriteLog);
+        }
+    }
+
     @Test
     public void testBeginTransactionRegistersLoadedIndexes() throws Exception {
         long dbId = 100L;
@@ -1447,6 +1534,116 @@ public class CompactionSchedulerTest {
 
         Assertions.assertEquals(3L, (long) MetricRepo.GAUGE_LAKE_COMPACTION_RUNNING.getValueLeader());
         Assertions.assertEquals(6L, (long) MetricRepo.GAUGE_LAKE_COMPACTION_RUNNING_TASKS.getValueLeader());
+    }
+
+    /** A job that keeps running until {@code finished[0]} is set, and then is committed and visible. */
+    private static CompactionJob newRunningJob(long txnId, boolean[] finished) {
+        PhysicalPartition partition = new PhysicalPartition(3, 3, new MaterializedIndex());
+        return new CompactionJob(new Database(), new LakeTable(), partition, txnId, false,
+                WarehouseManager.DEFAULT_RESOURCE, "wh", null) {
+            @Override
+            public CompactionTask.TaskResult getResult() {
+                return CompactionTask.TaskResult.NOT_FINISHED;
+            }
+
+            @Override
+            public boolean transactionHasCommitted() {
+                return finished[0];
+            }
+
+            @Override
+            public boolean waitTransactionVisible(long timeout, TimeUnit unit) {
+                return finished[0];
+            }
+        };
+    }
+
+    private static void mockLeaderWithWarehouse() {
+        MockedWarehouseManager mockedWarehouseManager = new MockedWarehouseManager();
+        mockedWarehouseManager.initDefaultWarehouse();
+        mockedWarehouseManager.setComputeNodesAssignedToTablet(
+                Sets.newHashSet(new ComputeNode(10001L, "192.168.0.2", 9050)));
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return mockedWarehouseManager;
+            }
+            @Mock
+            public boolean isLeader() {
+                return true;
+            }
+            @Mock
+            public boolean isReady() {
+                return true;
+            }
+        };
+    }
+
+    /** A request made while another compaction of the partition runs is served once, after that compaction finishes. */
+    @Test
+    public void testRequestDuringRunningCompactionIsServedAfterIt() {
+        mockLeaderWithWarehouse();
+        PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
+        for (PartitionStatistics.CompactionPriority request : List.of(
+                PartitionStatistics.CompactionPriority.UNSHARE, PartitionStatistics.CompactionPriority.MANUAL_COMPACT)) {
+            CompactionMgr compactionManager = new CompactionMgr();
+            compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(0, 0, 0));
+            List<PartitionStatistics.CompactionPriority> started = new ArrayList<>();
+            CompactionScheduler scheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+                    globalStateMgr, "") {
+                @Override
+                protected CompactionJob startCompaction(PartitionStatisticsSnapshot snapshot, CompactionWarehouseInfo info) {
+                    started.add(snapshot.getPriority());
+                    return newRunningJob(104, new boolean[] {false});
+                }
+            };
+            boolean[] ordinaryFinished = {false};
+            CompactionJob ordinaryJob = newRunningJob(103, ordinaryFinished);
+            scheduler.getRunningCompactions().put(partition, ordinaryJob);
+
+            if (request == PartitionStatistics.CompactionPriority.UNSHARE) {
+                compactionManager.triggerUnshareCompaction(partition);
+            } else {
+                compactionManager.triggerManualCompaction(partition);
+            }
+            scheduler.runOneCycle();
+            Assertions.assertSame(ordinaryJob, scheduler.getRunningCompactions().get(partition));
+            Assertions.assertEquals(request, compactionManager.getStatistics(partition).getPriority());
+
+            ordinaryFinished[0] = true;
+            scheduler.runOneCycle();
+            compactionManager.enableCompactionAfter(partition, 0);
+            scheduler.runOneCycle();
+            Assertions.assertEquals(List.of(request), started);
+            Assertions.assertNotSame(ordinaryJob, scheduler.getRunningCompactions().get(partition));
+
+            // The job took the request, so nothing is left to start when the job is gone.
+            Assertions.assertEquals(PartitionStatistics.CompactionPriority.DEFAULT,
+                    compactionManager.getStatistics(partition).getPriority());
+        }
+    }
+
+    /** A job only takes the request that it serves, not another one made while it started. */
+    @Test
+    public void testRequestDuringStartOfCompactionIsKept() {
+        mockLeaderWithWarehouse();
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
+        compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(100, 100, 100));
+        compactionManager.triggerManualCompaction(partition);
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+                globalStateMgr, "") {
+            @Override
+            protected CompactionJob startCompaction(PartitionStatisticsSnapshot snapshot, CompactionWarehouseInfo info) {
+                compactionManager.triggerUnshareCompaction(partition);
+                return newRunningJob(105, new boolean[] {false});
+            }
+        };
+
+        scheduler.runOneCycle();
+        Assertions.assertTrue(scheduler.getRunningCompactions().containsKey(partition));
+        Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
+                compactionManager.getStatistics(partition).getPriority());
     }
 
     @Test
@@ -1760,29 +1957,43 @@ public class CompactionSchedulerTest {
      * it reset.
      */
     private boolean startUnshare(OlapTable.OlapTableState state, boolean compactUnshares) {
+        final boolean[] reachedTabletCollection = {false};
+        LakeTable table = new LakeTable();
+        table.setState(state);
+        Assertions.assertNull(startUnshare(table, compactUnshares, Map.of(), reachedTabletCollection));
+        return reachedTabletCollection[0];
+    }
+
+    private CompactionJob startUnshare(LakeTable table, boolean compactUnshares, Map<Long, List<Long>> tablets,
+                                       boolean[] reachedTabletCollection) {
         new MockUp<TabletReshardUtils>() {
             @Mock
             public boolean compactUnsharesSharedFiles(OlapTable table) {
                 return compactUnshares;
             }
         };
-        final boolean[] reachedTabletCollection = {false};
         new MockUp<CompactionScheduler>() {
             @Mock
             public Map<Long, List<Long>> collectPartitionTablets(PhysicalPartition partition,
                                                                  ComputeResource computeResource) {
                 reachedTabletCollection[0] = true;
-                return Map.of();
+                return tablets;
+            }
+
+            @Mock
+            protected long beginTransaction(PartitionIdentifier partition, PhysicalPartition physicalPartition,
+                                            ComputeResource computeResource) {
+                return 1000L;
             }
         };
 
-        OlapTable table = new LakeTable();
         CompactionMgr compactionManager = new CompactionMgr();
         PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
         compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(1, 2, 3));
         compactionManager.triggerUnshareCompaction(partition);
         PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(compactionManager.getStatistics(partition));
-        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr,
                 globalStateMgr, "");
         new MockUp<GlobalStateMgr>() {
             @Mock
@@ -1807,13 +2018,57 @@ public class CompactionSchedulerTest {
             }
         };
         CompactionWarehouseInfo info = new CompactionWarehouseInfo("aaa", WarehouseManager.DEFAULT_RESOURCE, 0, 0);
-        table.setState(state);
 
-        Assertions.assertNull(compactionScheduler.startCompaction(snapshot, info));
+        CompactionJob job = compactionScheduler.startCompaction(snapshot, info);
         Assertions.assertEquals(reachedTabletCollection[0],
                 compactionManager.getStatistics(partition).getPriority() == PartitionStatistics.CompactionPriority.UNSHARE,
                 "a served UNSHARE keeps its priority, and dropping the request resets it");
-        return reachedTabletCollection[0];
+        return job;
+    }
+
+    /**
+     * On a table without file bundling every tablet writes its own txn log, so the UNSHARE commits the tablets that
+     * succeed and leaves the others to a later COMPACT. With file bundling it commits all of them or none.
+     */
+    @Test
+    public void testUnshareCommitsPartialSuccessOnlyWithoutFileBundling() {
+        List<CompactRequest> requests = new ArrayList<>();
+        LakeService service = Mockito.mock(LakeService.class);
+        Mockito.when(service.compact(Mockito.any())).thenAnswer(call -> {
+            requests.add(call.getArgument(0));
+            return new CompletableFuture<>();
+        });
+        Mockito.when(service.aggregateCompact(Mockito.any())).thenAnswer(call -> {
+            requests.addAll(((AggregateCompactRequest) call.getArgument(0)).requests);
+            return new CompletableFuture<>();
+        });
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return service;
+            }
+        };
+        new MockUp<LakeAggregator>() {
+            @Mock
+            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
+                                                    java.util.Collection<ComputeNode> candidateNodes) {
+                return new ComputeNode(1003L, "192.168.0.3", 9040);
+            }
+        };
+        for (boolean fileBundling : List.of(false, true)) {
+            requests.clear();
+            LakeTable table = new LakeTable();
+            table.setTableProperty(new TableProperty(new HashMap<>()));
+            table.setFileBundling(fileBundling);
+            CompactionJob job = startUnshare(table, true, Map.of(1001L, List.of(101L, 102L)), new boolean[1]);
+            Assertions.assertNotNull(job);
+            Assertions.assertTrue(job.isUnshare());
+            Assertions.assertEquals(!fileBundling, job.getAllowPartialSuccess());
+            Assertions.assertEquals(1, requests.size());
+            Assertions.assertTrue(requests.get(0).unshareSegments);
+            Assertions.assertTrue(requests.get(0).forceBaseCompaction);
+            Assertions.assertEquals(!fileBundling, requests.get(0).allowPartialSuccess);
+        }
     }
 
     @Test

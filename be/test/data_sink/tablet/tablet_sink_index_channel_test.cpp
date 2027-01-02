@@ -26,6 +26,7 @@
 #include "column/serde/encode_level.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_ingest_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/util/thrift_util.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "data_sink/tablet/olap_table_sink.h"
@@ -748,6 +749,106 @@ TEST_F(TabletSinkIndexChannelTest, primary_replica_node_not_connected) {
     ASSERT_TRUE(status.message().find("[R1][E112]Not connected to [10.128.8.0:8060]") != std::string::npos);
 }
 
+TEST_F(TabletSinkIndexChannelTest, open_request_carries_adaptive_load_spill_merge) {
+    using AdaptiveMerge = PTabletWriterOpenRequest::LakeTabletParams::AdaptiveLoadSpillMerge;
+    std::vector<std::optional<AdaptiveMerge>> sent;
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
+        auto* rpc_pair = static_cast<RpcOpenPair*>(arg);
+        const auto& params = rpc_pair->first->lake_tablet_params();
+        sent.push_back(params.has_adaptive_load_spill_merge() ? std::make_optional(params.adaptive_load_spill_merge())
+                                                              : std::nullopt);
+        rpc_pair->second->result.mutable_status()->set_status_code(TStatusCode::OK);
+        rpc_pair->second->Run();
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    TQueryOptions query_options;
+    query_options.__set_batch_size(4096);
+    query_options.__set_query_timeout(3600);
+    for (bool adaptive : {false, true}) {
+        auto runtime_state = _build_runtime_state(query_options);
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+
+        TDataSink data_sink = _data_sink;
+        data_sink.olap_table_sink.__set_is_lake_table(true);
+        if (adaptive) {
+            TAdaptiveLoadSpillMerge adaptive_merge;
+            adaptive_merge.__set_min_bytes(3L << 30);
+            adaptive_merge.__set_tasks(5);
+            data_sink.olap_table_sink.__set_adaptive_load_spill_merge(adaptive_merge);
+        }
+        auto sink =
+                std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), nullptr, runtime_state.get());
+        ASSERT_OK(sink->init(data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+
+        sent.clear();
+        ASSERT_OK(sink->open(runtime_state.get()));
+        ASSERT_FALSE(sent.empty());
+        for (const auto& adaptive_merge : sent) {
+            ASSERT_EQ(adaptive, adaptive_merge.has_value());
+            if (adaptive) {
+                EXPECT_EQ(3L << 30, adaptive_merge->min_bytes());
+                EXPECT_EQ(5, adaptive_merge->tasks());
+            }
+        }
+        (void)sink->close(runtime_state.get(), Status::Cancelled("test"));
+    }
+}
+
+TEST_F(TabletSinkIndexChannelTest, open_request_carries_common_node_version) {
+    std::vector<std::optional<std::string>> sent;
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
+        auto* rpc_pair = static_cast<RpcOpenPair*>(arg);
+        const auto& params = rpc_pair->first->lake_tablet_params();
+        sent.push_back(params.has_common_node_version() ? std::make_optional(params.common_node_version())
+                                                        : std::nullopt);
+        rpc_pair->second->result.mutable_status()->set_status_code(TStatusCode::OK);
+        rpc_pair->second->Run();
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    TQueryOptions query_options;
+    query_options.__set_batch_size(4096);
+    query_options.__set_query_timeout(3600);
+    for (const auto& version : {std::optional<std::string>(), std::optional<std::string>("main-1111111")}) {
+        auto runtime_state = _build_runtime_state(query_options);
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+
+        TDataSink data_sink = _data_sink;
+        data_sink.olap_table_sink.__set_is_lake_table(true);
+        if (version.has_value()) {
+            data_sink.olap_table_sink.__set_common_node_version(*version);
+        }
+        auto sink =
+                std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), nullptr, runtime_state.get());
+        ASSERT_OK(sink->init(data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+
+        sent.clear();
+        ASSERT_OK(sink->open(runtime_state.get()));
+        ASSERT_FALSE(sent.empty());
+        for (const auto& sent_version : sent) {
+            EXPECT_EQ(version, sent_version);
+        }
+        (void)sink->close(runtime_state.get(), Status::Cancelled("test"));
+    }
+}
+
 // Verify that _send_request() releases protobuf memory via Swap before returning.
 // This prevents cross-tracker memory accounting mismatch where protobuf memory allocated
 // under process_mem_tracker (via SCOPED(nullptr)) would be freed under instance_mem_tracker.
@@ -1020,6 +1121,74 @@ TEST_F(TabletSinkIndexChannelTest, DictionaryIdentityAggregationPreservesColumnO
         EXPECT_EQ(channel._valid_dict_cache_info.content_identities.at(column),
                   commit.valid_dict_content_identities[i]);
     }
+}
+
+static AddChunksRequestBuilder make_two_index_builder(int64_t txn_id, bool flexible_partial_update) {
+    AddChunksChannelSpec spec;
+    spec.flexible_partial_update = flexible_partial_update;
+    for (int64_t index_id : {1, 2}) {
+        PerIndexSpec index;
+        index.index_id = index_id;
+        index.txn_id = txn_id;
+        spec.indexes.push_back(index);
+    }
+    AddChunksRequestBuilder builder;
+    builder.init(std::move(spec));
+    return builder;
+}
+
+// A flexible partial update ships every entry of the load's column-set dictionary once, with the first
+// request built after the entry was interned, to every index of the node.
+TEST(AddChunksRequestBuilderTest, flexible_partial_update_ships_new_dictionary_entries) {
+    constexpr int64_t kTxnId = 730101;
+    auto dict = FlexiblePartialUpdateRegistry::instance()->retain(kTxnId);
+    DeferOp release([&]() { FlexiblePartialUpdateRegistry::instance()->release(kTxnId); });
+    auto builder = make_two_index_builder(kTxnId, true);
+    const std::vector<std::vector<int64_t>> tablet_ids(2);
+    AddChunksSendOptions opts;
+
+    ASSERT_EQ(0, dict->intern({"k", "v1"}));
+    ASSERT_EQ(1, dict->intern({"v2", "k"}));
+    auto first = builder.build(tablet_ids, opts);
+    ASSERT_EQ(2, first.requests_size());
+    for (const auto& request : first.requests()) {
+        ASSERT_TRUE(request.has_column_set_dict());
+        EXPECT_EQ(0, request.column_set_dict().first_set_id());
+        ASSERT_EQ(2, request.column_set_dict().sets_size());
+        ASSERT_EQ(2, request.column_set_dict().sets(1).column_names_size());
+        EXPECT_EQ("k", request.column_set_dict().sets(1).column_names(0));
+        EXPECT_EQ("v2", request.column_set_dict().sets(1).column_names(1));
+    }
+
+    // No new entry, nothing to ship.
+    auto second = builder.build(tablet_ids, opts);
+    EXPECT_FALSE(second.requests(0).has_column_set_dict());
+    EXPECT_FALSE(second.requests(1).has_column_set_dict());
+
+    ASSERT_EQ(2, dict->intern({"k"}));
+    opts.eos = true;
+    auto last = builder.build(tablet_ids, opts);
+    for (const auto& request : last.requests()) {
+        ASSERT_TRUE(request.has_column_set_dict());
+        EXPECT_EQ(2, request.column_set_dict().first_set_id());
+        ASSERT_EQ(1, request.column_set_dict().sets_size());
+        EXPECT_EQ("k", request.column_set_dict().sets(0).column_names(0));
+    }
+}
+
+// Any other load never carries the dictionary, even when one exists for its txn.
+TEST(AddChunksRequestBuilderTest, other_loads_ship_no_dictionary) {
+    constexpr int64_t kTxnId = 730102;
+    auto dict = FlexiblePartialUpdateRegistry::instance()->retain(kTxnId);
+    DeferOp release([&]() { FlexiblePartialUpdateRegistry::instance()->release(kTxnId); });
+    ASSERT_EQ(0, dict->intern({"k", "v1"}));
+    auto builder = make_two_index_builder(kTxnId, false);
+    const std::vector<std::vector<int64_t>> tablet_ids(2);
+    AddChunksSendOptions opts;
+    opts.eos = true;
+    auto request = builder.build(tablet_ids, opts);
+    EXPECT_FALSE(request.requests(0).has_column_set_dict());
+    EXPECT_FALSE(request.requests(1).has_column_set_dict());
 }
 
 } // namespace starrocks

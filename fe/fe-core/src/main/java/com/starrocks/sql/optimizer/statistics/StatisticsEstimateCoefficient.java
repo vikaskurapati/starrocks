@@ -48,10 +48,17 @@ public class StatisticsEstimateCoefficient {
     // times, judged by an upper bound of the reduction. The bound is loose: a filter shrinks the rows but not the NDV,
     // so a pushed aggregation with a bound of 6.7x can still reduce 12x.
     public static final double HIGH_CARDINALITY_PUSH_DOWN_MIN_REDUCTION = 5;
+    // An aggregation is not refused below joins that can multiply its rows more than this many times. If its columns turn
+    // out to be correlated, refusing it cost 11% of the time with joins that keep the rows, but 70% with twice the rows.
+    // It is not 1, because the NDV of a unique key is often estimated a little below its rows.
+    public static final double PUSH_DOWN_REFUSAL_MAX_ROWS_MULTIPLIED = 1.2;
     // default selectivity for anti join
     public static final double DEFAULT_ANTI_JOIN_SELECTIVITY_COEFFICIENT = 0.4;
     // default shuffle column row count limit
     public static final double DEFAULT_PRUNE_SHUFFLE_COLUMN_ROWS_LIMIT = 200000;
+    // a join key with more nulls than this on either side is not used as the only shuffle column:
+    // all its nulls hash to the same instance
+    public static final double PRUNE_SHUFFLE_COLUMN_MAX_NULLS_FRACTION = 0.05;
 
     public static final long TINY_SCALE_ROWS_LIMIT = 50000;
 

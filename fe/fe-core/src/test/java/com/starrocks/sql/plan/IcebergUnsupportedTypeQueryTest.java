@@ -14,6 +14,8 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.FeConstants;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.thrift.TExplainLevel;
@@ -21,9 +23,7 @@ import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.util.List;
 
 /**
@@ -31,7 +31,7 @@ import java.util.List;
  * (e.g., geometry with an unsupported CRS, timestamp_nano) fails at analysis time with a clear error,
  * while querying supported columns on the same table works fine.
  */
-public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
+public class IcebergUnsupportedTypeQueryTest extends PlanTestBase {
     @Test
     public void testGeographyAccessAndNestedOutput() throws Exception {
         String table = "iceberg0.unpartitioned_db.t_unknown_types";
@@ -42,8 +42,11 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
         SemanticException ex = Assertions.assertThrows(SemanticException.class,
                 () -> getFragmentPlan("SELECT locations FROM " + table));
         assertContains(ex.getMessage(), "Nested GEOGRAPHY/GEOMETRY query results are not supported");
+        starRocksAssert.withView("CREATE VIEW nested_iceberg_geo AS " + sql,
+                () -> assertContains(getFragmentPlan("SELECT * FROM nested_iceberg_geo"), "IcebergScanNode"));
+
         ex = Assertions.assertThrows(SemanticException.class,
-                () -> getFragmentPlan("CREATE VIEW nested_iceberg_geo AS " + sql));
+                () -> getFragmentPlan("CREATE VIEW iceberg0.unpartitioned_db.nested_iceberg_geo AS " + sql));
         assertContains(ex.getMessage(), "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions");
     }
 
@@ -55,7 +58,7 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
         assertContains(planQuery(sql, TExplainLevel.NORMAL), "IcebergScanNode");
 
         assertContains(planQuery("SELECT ST_AsText(geom_struct.shape)" + from, TExplainLevel.VERBOSE),
-                "ColumnAccessPath: [/geom_struct/shape]", "struct<`shape` GEOMETRY>");
+                "ColumnAccessPath: [/geom_struct/shape]", "struct<`shape` GEOMETRY('EPSG:3857')>");
         assertContains(planQuery("SELECT geom_struct.label" + from, TExplainLevel.VERBOSE),
                 "ColumnAccessPath: [/geom_struct/label]", "struct<`label` varchar");
     }
@@ -78,11 +81,15 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
                 () -> getFragmentPlan("SELECT geom_struct.shape" + from));
         assertContains(ex.getMessage(), "GEOMETRY query results are not supported");
         ex = Assertions.assertThrows(SemanticException.class,
-                () -> getFragmentPlan("CREATE VIEW nested_iceberg_geometry AS SELECT ST_AsText(geom_array[1])" + from));
-        assertContains(ex.getMessage(), "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions");
-        ex = Assertions.assertThrows(SemanticException.class,
                 () -> getFragmentPlan("SELECT ST_AsText(bad_geom_array[1])" + from));
         assertContains(ex.getMessage(), "Datatype of external table column [bad_geom_array] is not supported");
+    }
+
+    @Test
+    public void testNestedGeometryInNativeView() throws Exception {
+        starRocksAssert.withView("CREATE VIEW nested_iceberg_geometry AS SELECT ST_AsText(geom_array[1]) AS wkt "
+                        + "FROM iceberg0.unpartitioned_db.t_unknown_types",
+                () -> assertContains(getFragmentPlan("SELECT wkt FROM nested_iceberg_geometry"), "IcebergScanNode"));
     }
 
     @Test
@@ -92,12 +99,11 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
         assertContains(ex.getMessage(), "Datatype of external table column [geo_col] is not supported");
     }
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
-        ConnectorPlanTestBase.doInit(newFolder(temp, "junit").toURI().toString());
+        PlanTestBase.beforeClass();
+        FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     @Test

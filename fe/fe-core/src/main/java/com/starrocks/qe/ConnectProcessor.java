@@ -81,6 +81,7 @@ import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.DmlStmt;
@@ -93,6 +94,7 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
+import com.starrocks.sql.ast.warehouse.SetWarehouseStmt;
 import com.starrocks.sql.common.AuditEncryptionChecker;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.LargeInPredicateException;
@@ -134,6 +136,8 @@ public class ConnectProcessor {
 
     protected final ConnectContext ctx;
     private ByteBuffer packetBuf;
+    // what the statements of the packet were parsed with
+    private PreparedQuery.ParserSettings parserSettings;
 
     protected StmtExecutor executor = null;
     // Set only by callers that audit a statement another executor ran; see setScanStatsExecutor.
@@ -163,6 +167,8 @@ public class ConnectProcessor {
                     if (!warehouseMgr.warehouseExists(newWarehouseName)) {
                         throw new StarRocksException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, newWarehouseName);
                     }
+                    // the same privilege as SET WAREHOUSE: USAGE on the target, none for the default warehouse
+                    Authorizer.check(new SetWarehouseStmt(newWarehouseName), ctx);
                     ctx.setCurrentWarehouse(newWarehouseName);
                 } else {
                     ctx.getState().setError("not supported command");
@@ -188,9 +194,8 @@ public class ConnectProcessor {
     private void handleChangeUser() throws IOException {
         if (!MysqlProto.changeUser(ctx, packetBuf)) {
             LOG.warn("Failed to execute command `Change user`.");
-            // MysqlProto.changeUser answers a rejected COM_CHANGE_USER itself, leaving the error
-            // on the state (an unsupported authentication mode, or a database that cannot be
-            // opened for the new user), and returns before resetConnectionSession() drops the
+            // MysqlProto.changeUser leaves the rejection error on ctx.getState() for
+            // finalizeCommand() to send, and returns before resetConnectionSession() drops the
             // buffer. Replace the diagnostics area here so SHOW ERRORS reports that rejection, and
             // so the previous user's diagnostics do not survive an attempt to hand this connection
             // to somebody else.
@@ -430,8 +435,10 @@ public class ConnectProcessor {
             return SqlCredentialRedactor.redact(origStmt);
         } else {
             // Always redact credentials as defense in depth - raw SQL may contain
-            // credentials that AuditEncryptionChecker does not yet recognize
-            return SqlCredentialRedactor.redact(LogUtil.removeLineSeparator(origStmt));
+            // credentials that AuditEncryptionChecker does not yet recognize.
+            // Redact before the line separators are removed: without its line break, a "--" comment
+            // can take in the next line, and the redactor skips comments.
+            return LogUtil.removeLineSeparator(SqlCredentialRedactor.redact(origStmt));
         }
     }
 
@@ -598,6 +605,7 @@ public class ConnectProcessor {
 
     private List<StatementBase> parseStatements(String originStmt) throws AnalysisException {
         try (Timer ignored = Tracers.watchScope(Tracers.Module.PARSER, "Parser")) {
+            parserSettings = PreparedQuery.ParserSettings.of(ctx.getSessionVariable());
             return SqlParser.parse(originStmt, ctx.getSessionVariable());
         } catch (ParsingException parsingException) {
             throw new AnalysisException(parsingException.getMessage());
@@ -692,6 +700,7 @@ public class ConnectProcessor {
     private void executeStmtWithAudit(StatementBase parsedStmt, String auditSql) throws Exception {
         try {
             executor = new StmtExecutor(ctx, parsedStmt);
+            executor.setParserSettings(parserSettings);
             ctx.setExecutor(executor);
 
             SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
@@ -859,7 +868,8 @@ public class ConnectProcessor {
         ctx.setQueryId(UUIDUtil.genUUID());
         ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
         if (Config.enable_print_sql) {
-            LOG.info("Begin to execute sql, type: query, query id:{}, sql:{}", ctx.getQueryId(), originStmt);
+            LOG.info("Begin to execute sql, type: query, query id:{}, sql:{}", ctx.getQueryId(),
+                    SqlCredentialRedactor.redact(originStmt));
         }
 
         for (int i = 0; i < stmts.size(); ++i) {
@@ -1471,9 +1481,11 @@ public class ConnectProcessor {
 
                 StatementBase statement = SqlParser.parseSingleStatement(request.modified_variables_sql,
                         ctx.getSessionVariable().getSqlMode());
-                executor = StmtExecutor.newInternalExecutor(ctx, statement);
-                executor.setProxy();
-                executor.execute();
+                try (var ignored = ctx.keepQuerySource()) {
+                    executor = StmtExecutor.newInternalExecutor(ctx, statement);
+                    executor.setProxy();
+                    executor.execute();
+                }
             }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;

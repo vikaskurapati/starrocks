@@ -25,7 +25,7 @@ Paimon catalog 是一种 external catalog，可以让您在不进行数据导入
 
 ## 使用注意事项
 
-Paimon catalog 支持查询数据、创建和删除 Paimon 数据库与表，以及通过 INSERT INTO、INSERT OVERWRITE 和 CREATE TABLE AS SELECT 写入数据。不支持 UPDATE、DELETE 和 CREATE TABLE LIKE。
+Paimon catalog 支持查询数据。自 v4.2.1 起，还支持创建和删除 Paimon 数据库与表，以及通过 INSERT INTO、INSERT OVERWRITE 和 CREATE TABLE AS SELECT 写入数据。不支持 UPDATE、DELETE 和 CREATE TABLE LIKE。
 
 ## Paimon to StarRocks data types
 
@@ -703,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## 创建和删除 Paimon 数据库与表
 
+该功能自 v4.2.1 起支持。
+
 以下操作直接创建或删除 Paimon 原生对象。示例使用已有的 `paimon_catalog_fs` catalog，其 warehouse 和存储凭证已配置。
 
 ### CREATE DATABASE
@@ -792,7 +794,7 @@ PROPERTIES (
 
 - 不支持 `DISTRIBUTED BY`、`ORDER BY`、`ROLLUP`、生成列、聚合列和 `AUTO_INCREMENT`。
 - 不支持非 NULL 的列默认值。
-- 不支持 `CREATE TABLE LIKE`，也不支持通过 `UPDATE`、`DELETE` 写入数据。
+- 不支持 `CREATE TABLE LIKE`。
 
 ### CREATE TABLE AS SELECT
 
@@ -845,6 +847,8 @@ DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 
 ## 向 Paimon 写入数据
 
+该功能自 v4.2.1 起支持。
+
 可以使用 `INSERT INTO ... VALUES` 或 `INSERT INTO ... SELECT` 向 Paimon catalog 中的原生 file-store 表写入数据。Append-only 表支持 `bucket = -1` 或正数固定分桶。主键表要求正数固定分桶和 `deduplicate` 合并引擎。写入已有主键会执行整行 upsert，不是部分列更新。
 
 ```sql
@@ -865,6 +869,20 @@ SELECT 2, 'two';
 支持显式列列表和 `BY NAME`。指定静态分区时，输入中不包含分区列，分区列在原生 schema 中的位置不受限制。省略的可空列填充 NULL，必填列必须提供值。对于配置了 Paimon 原生默认值的列，需要显式提供值，暂不支持省略该列或使用 `DEFAULT`。
 
 `INSERT OVERWRITE` 默认覆盖整张表。指定 `PARTITION` 时仅覆盖该分区。设置 `dynamic_overwrite = true` 且未指定分区时，仅覆盖输入数据涉及的分区。输入为空时，全表或静态分区覆盖会清空目标；动态分区覆盖不会修改数据。
+
+主键表还支持 `UPDATE` 和 `DELETE`：
+
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` 更新主键表中满足条件的行（支持 `WITH` CTE）。必须指定 `WHERE` 子句，且不允许更新主键列、分区列、分桶列或 `sequence.field` 列；暂不支持 `FROM` 子句、Unified Catalog 目标、设置了 `deletion-vectors.enabled = true` 或 `rowkind.field` 的表，以及包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列的表。
+- `DELETE FROM <table_name> [WHERE <condition>]` 删除主键表中满足条件的行。当省略 `WHERE` 子句，或 `WHERE` 子句仅由 `AND` 连接的 `partition_col = literal` 分区等值谓词组成（且未启用 `delete.force-produce-changelog`）时，StarRocks 会直接执行元数据级整表或分区清空；否则写入行级删除记录。暂不支持 `PARTITION (...)`、`USING`、`WITH` 子句，以及设置了 `ignore-delete = true` 的表；此外，对于设置了 `deletion-vectors.enabled = true` 的表，或主键列 / `sequence.field` 包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 的表，不支持行级 `DELETE`（元数据级整表及分区删除不受影响）。
+
+```sql
+UPDATE paimon_catalog_fs.ddl_demo.pk_demo
+SET payload = 'updated'
+WHERE dt = DATE '2026-10-29' AND id = 1;
+
+DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
+WHERE dt = DATE '2026-10-29' AND id = 2;
+```
 
 :::warning
 
@@ -926,7 +944,47 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### 查询 Paimon 向量索引
+
+StarRocks 支持使用 Paimon 的 Lumina 向量全局索引加速单表向量 Top-N 查询。
+
+#### 使用条件
+
+- **表属性**：Paimon 无主键表（Append-Only），且开启 `'data-evolution.enabled' = 'true'` 和 `'row-tracking.enabled' = 'true'`，查询目标位于 `main` 分支。
+- **列类型**：向量列必须为非空的 `ARRAY<FLOAT>`，且数组元素不能为空。
+- **索引覆盖**：查询快照（或带分区过滤时命中的分区）需被 `lumina` 向量索引完整覆盖，索引类型为 `bruteforce` 或 `diskann`（`rawf32` 编码、不含 tag 扩展），且距离度量和向量维度与查询一致。
+- **查询语法**：查询向量需为常量，包含显式 `LIMIT`，并按以下方式排序：
+  - `APPROX_L2_DISTANCE(...) ASC`
+  - `APPROX_COSINE_SIMILARITY(...) DESC`
+  - `APPROX_INNER_PRODUCT(...) DESC`
+
+#### 查询示例
+
+```SQL
+SELECT id, APPROX_L2_DISTANCE(embedding, CAST([1, 2, 3, 4] AS ARRAY<FLOAT>)) AS distance
+FROM documents
+ORDER BY distance
+LIMIT 10;
+```
+
+#### 配合过滤条件查询
+
+支持在 `WHERE` 子句中对**分区列**或**已有完整 BTree 全局索引的列**添加过滤条件，支持比较运算、`IN`、`IS [NOT] NULL` 以及它们的 `AND` 组合：
+
+- 分区过滤会先裁剪目标分区；
+- BTree 索引过滤会先缩小候选行范围，再执行向量检索；
+- 如果包含其他不支持的过滤条件，查询会自动退回普通扫描执行。
+
+#### 执行模式与回退
+
+通过会话变量 `paimon_global_index_mode` 控制执行行为：
+
+- `auto`（默认）：索引不可用或遇到可恢复错误时，自动回退到同一快照的普通扫描；
+- `distributed`：强制使用分布式索引查询，失败时直接返回错误。
+
 ### 查看计划扫描的数据量
+
+该功能自 v4.2.1 起支持。
 
 `EXPLAIN VERBOSE` 和 `EXPLAIN COSTS` 会为每个 Paimon 扫描节点显示候选文件指标，普通 `EXPLAIN` 不显示该指标块：
 
@@ -961,6 +1019,8 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
 它反映候选扫描数据量，不表示实际 I/O、输出大小或执行限制。因此，即使 `LIMIT` 很小，仍可能选中很大的文件。
 
 ### 查看全局索引决策
+
+该功能自 v4.2.1 起支持。
 
 物理 `EXPLAIN` 会为每个 Paimon 数据扫描显示全局索引配置模式、所选路径和规划结果。
 分布式索引成功应用后，`EXPLAIN VERBOSE` 和 `EXPLAIN COSTS` 还会显示索引详情。

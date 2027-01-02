@@ -40,6 +40,7 @@
 #include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -101,29 +102,29 @@ public:
         TColumn pk1;
         pk1.column_name = "pk1_bigint";
         pk1.__set_is_key(true);
-        pk1.column_type.type = TPrimitiveType::BIGINT;
+        pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(pk1);
         TColumn pk2;
         pk2.column_name = "pk2_int";
         pk2.__set_is_key(true);
-        pk2.column_type.type = TPrimitiveType::INT;
+        pk2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(pk2);
         TColumn pk3;
         pk3.column_name = "pk3_int";
         pk3.__set_is_key(true);
-        pk3.column_type.type = TPrimitiveType::INT;
+        pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(pk3);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -329,9 +330,8 @@ TEST_F(TableReaderTest, test_basic_read) {
     verify_chunk_eq(scan_value_schema, expect_scan_result.get(), scan_result.get());
 }
 
-// multi_get reads through TabletUpdates::get_column_values, which pads CHAR to its declared width for a partial
-// update. A lookup hands the values to a query (a short-circuit point lookup, dict_mapping) and must return them
-// as a scan does: 'ab' in a CHAR(10) came back as 'ab' and eight '\0', length 10.
+// multi_get hands the values to a query (a short-circuit point lookup, dict_mapping) and must return CHAR as a scan
+// does, without the zero padding of the segment: 'ab' in a CHAR(10) once came back as 'ab' and eight '\0', length 10.
 TEST_F(TableReaderTest, test_multi_get_char_is_not_padded) {
     TCreateTabletReq request;
     request.tablet_id = rand();
@@ -343,13 +343,12 @@ TEST_F(TableReaderTest, test_multi_get_char_is_not_padded) {
     TColumn pk;
     pk.column_name = "pk";
     pk.__set_is_key(true);
-    pk.column_type.type = TPrimitiveType::BIGINT;
+    pk.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     request.tablet_schema.columns.push_back(pk);
     TColumn c;
     c.column_name = "c";
     c.__set_is_key(false);
-    c.column_type.type = TPrimitiveType::CHAR;
-    c.column_type.__set_len(10);
+    c.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, 10));
     request.tablet_schema.columns.push_back(c);
     ASSERT_OK(StorageEngine::instance()->create_tablet(request));
     TabletSharedPtr tablet = StorageEngine::instance()->tablet_manager()->get_tablet(request.tablet_id, false);

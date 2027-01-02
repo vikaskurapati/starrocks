@@ -60,6 +60,8 @@ import com.starrocks.lake.LakeMaterializedView;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.analyzer.mv.IvmSchemaCompat;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.PCellSortedSet;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
@@ -73,12 +75,15 @@ import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.mv.MVCorrelation;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.sql.optimizer.rule.mv.MaterializedViewWrapper;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.Type;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -100,6 +105,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
@@ -569,6 +575,81 @@ public class MvRewritePreprocessor {
     }
 
     /**
+     * Why the mv can no longer answer queries because a base table's schema changed, or null.
+     */
+    public static String checkBaseSchemaDrift(MaterializedView mv, MvPlanContext mvPlanContext,
+                                              Set<Table> queryTables) {
+        String scaleDrift = checkDecimalScaleDrift(mv, mvPlanContext);
+        return scaleDrift != null ? scaleDrift : checkExternalSchemaDrift(mv, mvPlanContext, queryTables);
+    }
+
+    /**
+     * Activating an mv only compares primitive types, so its column can keep DECIMAL(10,2) while the defining query now
+     * outputs DECIMAL(12,4), or the reverse. With a smaller scale in the mv its data is rounded, and in both cases the
+     * rewrite replaces the query's column with the mv's one without a cast, so an aggregate reads it with a wrong scale.
+     */
+    private static String checkDecimalScaleDrift(MaterializedView mv, MvPlanContext mvPlanContext) {
+        List<ColumnRefOperator> planOutputs = mvPlanContext.getOutputColumns();
+        List<Column> mvColumns = mv.getOrderedOutputColumns();
+        if (planOutputs.size() != mvColumns.size()) {
+            return null;
+        }
+        for (int i = 0; i < mvColumns.size(); i++) {
+            Type mvType = mvColumns.get(i).getType();
+            Type planType = planOutputs.get(i).getType();
+            if (mvType.isDecimalV3() && planType.isDecimalV3()
+                    && ((ScalarType) mvType).getScalarScale() != ((ScalarType) planType).getScalarScale()) {
+                return String.format("column %s is %s in the mv but %s in its plan", mvColumns.get(i).getName(),
+                        mvType, planType);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Why the mv can no longer answer queries on its external base tables, or null. Such a table can change a column's
+     * type (e.g. an Iceberg INT -> BIGINT promote) without a new snapshot, so the mv stays fresh and active until a
+     * refresh checks its schema, and a rewrite would read the mv's column as the new type.
+     */
+    private static String checkExternalSchemaDrift(MaterializedView mv, MvPlanContext mvPlanContext,
+                                                   Set<Table> queryTables) {
+        List<LogicalScanOperator> mvScans = MvUtils.getScanOperator(mvPlanContext.getLogicalPlan());
+        if (mvScans.stream().allMatch(scan -> scan.getTable().isNativeTableOrMaterializedView())) {
+            return null;
+        }
+        // A plan built after the change outputs the new type while the mv still stores the old one.
+        List<ColumnRefOperator> planOutputs = mvPlanContext.getOutputColumns();
+        List<Column> mvColumns = mv.getOrderedOutputColumns();
+        if (planOutputs.size() == mvColumns.size()) {
+            for (int i = 0; i < mvColumns.size(); i++) {
+                Type planType = AnalyzerUtils.transformTableColumnType(planOutputs.get(i).getType(), false);
+                if (!IvmSchemaCompat.isColumnCompatible(mvColumns.get(i), planType)) {
+                    return String.format("column %s is %s in the mv but %s in its plan",
+                            mvColumns.get(i).getName(), mvColumns.get(i).getType(), planType);
+                }
+            }
+        }
+        // A plan cached before the change still reads the old type. Any change counts: one that keeps the column's
+        // layout can still change a derived type, e.g. a decimal precision change widens the type of c * c.
+        Map<Table, Table> currentTables = queryTables.stream()
+                .collect(Collectors.toMap(Function.identity(), Function.identity(), (a, b) -> a));
+        for (LogicalScanOperator scan : mvScans) {
+            Table current = currentTables.get(scan.getTable());
+            if (current == null || current == scan.getTable() || scan.getTable().isNativeTableOrMaterializedView()) {
+                continue;
+            }
+            for (Column planColumn : scan.getColRefToColumnMetaMap().values()) {
+                Column currentColumn = current.getColumn(planColumn.getName());
+                if (currentColumn != null && !currentColumn.getType().equals(planColumn.getType())) {
+                    return String.format("column %s.%s is %s but the mv plan was built with %s", current.getName(),
+                            planColumn.getName(), currentColumn.getType(), planColumn.getType());
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * Return an invalid result if the given plan contexts are non-empty and none of them is a valid mv plan,
      * otherwise null (meaning the plan contexts do not rule the mv out).
      */
@@ -703,6 +784,10 @@ public class MvRewritePreprocessor {
         for (MaterializedIndexMeta indexMeta : olapTable.getVisibleIndexMetas()) {
             long indexMetaId = indexMeta.getIndexMetaId();
             if (indexMetaId == olapTable.getBaseIndexMetaId()) {
+                continue;
+            }
+            // A synchronous materialized view whose definition is not NORMAL answers no query.
+            if (!indexMeta.isSyncMvUsable()) {
                 continue;
             }
             // Old sync mv may not contain the index define sql.
@@ -842,6 +927,13 @@ public class MvRewritePreprocessor {
         } else {
             logMVPrepare(tracers, mv, "MV's partitions to refresh(size: {}): {}", partitionNamesToRefresh.size(),
                     partitionNamesToRefresh);
+        }
+
+        String schemaDrift = checkBaseSchemaDrift(mv, mvPlanContext, queryTables);
+        if (schemaDrift != null) {
+            logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
+            OptimizerTraceUtil.logMVRewriteFailReason(tracers, mv.getName(), schemaDrift);
+            return;
         }
 
         MaterializationContext materializationContext = buildMaterializationContext(context, mv, mvPlanContext,

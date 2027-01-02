@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 根据 STRUCT 表达式构造临时 [FILE](../../data-types/other-data-types/FILE.md) 值，支持 `named_struct(...)` 和 STRUCT 列。本函数不访问存储，也不推断元信息。
 
+该函数自 v4.2.1 起支持。
+
 ## 语法
 
 ```sql
@@ -43,7 +45,7 @@ FILE to_file(STRUCT struct_expr)
 - 不校验 URI 格式、MIME 类型、校验和，以及引用的字节范围。
 - `inline` 保存原始字节。空字符串和零长度二进制值仍算非 NULL，并会被保留。
 
-如果 `content_type` 缺失或为空，`ai_complete` 或 `ai_embed` 在使用该 FILE 时会尝试推断媒体类型。参见 [FILE 输入支持范围](../ai-functions/ai_functions.mdx#file-input)。
+如果 `content_type` 缺失或为空，`ai_complete` 或 `ai_embed` 在使用该 FILE 时会尝试推断媒体类型。参见 [FILE 输入支持范围](../ai-functions/ai_functions.mdx#file-输入支持范围)。
 
 ## 示例
 

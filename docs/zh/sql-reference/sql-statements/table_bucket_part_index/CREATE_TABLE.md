@@ -204,6 +204,32 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 - BITMAP：Bitmap 类型不需要指定长度或默认值。它表示一组无符号的 bigint 数字。最大元素可达 2^64 - 1。
 
+#### 实验性原生 GEO 列
+
+在隔离的存算一体或存算分离 OLAP 测试集群中，于 FE 启动前在 `fe.conf` 中将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。请使用兼容的 FE 和 BE 或 CN 构建。有关使用 `INSERT VALUES` 和 `INSERT SELECT` 写入原生 GEO 值的示例，请参见 [INSERT](../loading_unloading/INSERT.md)。存储生命周期和混合版本兼容性仍不在此实验功能的支持范围内。
+
+永久和临时内部 OLAP `DUPLICATE KEY` 和 `UNIQUE KEY` 表中的原生 GEO 标量值列支持 `NULL` 和 `NOT NULL`。省略该修饰符时允许 NULL。仅可空 GEO 列支持 `DEFAULT NULL`，`NOT NULL` GEO 列必须省略默认值。`GEOGRAPHY` 使用球面边和 `OGC:CRS84`。`GEOMETRY('<CRS>')` 使用平面边，并将显式指定的 CRS 标识以 ASCII 大写形式存储。GEO 列不能用作键列、排序列、分区列、分桶列、索引列（包括布隆过滤器）或生成列。有关明细表中 CTAS 推断的可空 GEO 列，请参见 [CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#实验性原生-geo-列)。`CREATE TABLE LIKE` 和嵌套 GEO 列不在此功能范围内。
+
+`UNIQUE KEY` 表中的 GEO 值列与其他值列一样隐式使用 `REPLACE`。相同键的新行会替换之前的 GEO 值，即使新值是 SQL `NULL` 或空几何对象。请通过 `CREATE TABLE` 或 `CREATE TEMPORARY TABLE` 定义这些列。不支持将 `UNIQUE KEY` 表用作 CTAS 的目标，也不支持通过 `ALTER TABLE` 添加或修改此类 GEO 列。
+
+创建永久或临时内部 OLAP `AGGREGATE KEY` 表时，每个原生 GEO 标量值列必须指定 `REPLACE` 或 `REPLACE_IF_NOT_NULL`。`REPLACE` 支持 `NOT NULL`。即使声明了 `NOT NULL`，`REPLACE_IF_NOT_NULL` 列也会被设为可空。可以省略默认值，或在声明允许 NULL 时指定 `DEFAULT NULL`。两种聚合方式都不接受显式的 `NOT NULL DEFAULT NULL`。从列定义推断聚合键时，同样适用聚合表的常规键和分桶规则。
+
+有关明细表和聚合表中原生 GEO 列的架构变更，请参见 [ALTER TABLE](./ALTER_TABLE.md#原生-geo-列实验性)。
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NOT NULL,
+    shape GEOMETRY('EpSg:03857') NOT NULL,
+    custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
+例如，`EpSg:03857` 存储为 `EPSG:03857`，SRID 为 3857；`Local:City` 存储为 `LOCAL:CITY`，无 SRID。`EPSG:03857` 与 `EPSG:3857` 是不同的标识，`EPSG:4326` 与 `OGC:CRS84` 也是不同的标识。
+
 ### `agg_type`
 
 聚合类型。如果未指定，则此列是键列。
@@ -1009,6 +1035,8 @@ PROPERTIES (
 - `flat_json.column.max`（可选）：Flat JSON 可提取的最大子字段数。此参数仅在 `flat_json.enable` 设置为 `true` 时生效。默认值：`100`。
 
 ### 为基于范围分布的表指定 Tablet 目标大小
+
+该属性自 v4.2.1 起支持。
 
 *仅适用于基于范围分布的表*
 

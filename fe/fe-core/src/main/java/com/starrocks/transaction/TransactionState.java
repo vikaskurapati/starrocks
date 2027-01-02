@@ -37,6 +37,7 @@ package com.starrocks.transaction;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -57,6 +58,15 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.LoadJobSourceTypePB;
+import com.starrocks.persist.proto.LoadedTableIndexesPB;
+import com.starrocks.persist.proto.TransactionLoadIdPB;
+import com.starrocks.persist.proto.TransactionLoadIdsPB;
+import com.starrocks.persist.proto.TransactionStatePB;
+import com.starrocks.persist.proto.TxnCoordinatorPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.FrontendOptions;
@@ -79,6 +89,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -88,6 +100,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
@@ -199,6 +212,10 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         // be multiple backends on the same physical node, so the ip is not unique
         // among backends, but backend id is unique.
         private long backendId = -1;
+        // The process of the coordinator backend, a random id that the backend draws at startup. Only set if
+        // sourceType is BE and the backend sends it. It tells the transactions that a process left behind when it
+        // restarted. Not persisted, like backendId.
+        private TUniqueId processUid;
 
         public TxnCoordinator() {
         }
@@ -214,8 +231,13 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         }
 
         public static TxnCoordinator fromBackend(String ip, long backendId) {
+            return fromBackend(ip, backendId, null);
+        }
+
+        public static TxnCoordinator fromBackend(String ip, long backendId, TUniqueId processUid) {
             TxnCoordinator coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.BE, ip);
             coordinator.backendId = backendId;
+            coordinator.processUid = processUid;
             return coordinator;
         }
 
@@ -223,9 +245,36 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
             return backendId;
         }
 
+        public TUniqueId getProcessUid() {
+            return processUid;
+        }
+
         @Override
         public String toString() {
             return sourceType.toString() + ": " + ip;
+        }
+
+        public TxnCoordinatorPB toProto() {
+            TxnCoordinatorPB.Builder builder = TxnCoordinatorPB.newBuilder();
+            if (sourceType != null) {
+                builder.setSourceType(ProtoEnums.toProto(sourceType, TxnCoordinatorPB.TxnSourceType.class));
+            }
+            if (ip != null) {
+                builder.setIp(ip);
+            }
+            return builder.build();
+        }
+
+        public static TxnCoordinator fromProto(TxnCoordinatorPB pb) {
+            TxnCoordinator value = new TxnCoordinator();
+            if (pb.hasSourceType()) {
+                value.sourceType = ProtoEnums.fromProto(pb.getSourceType(), pb.getSourceTypeValue(),
+                        TxnSourceType.class, value.sourceType);
+            }
+            if (pb.hasIp()) {
+                value.ip = pb.getIp();
+            }
+            return value;
         }
     }
 
@@ -921,40 +970,117 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         }
     }
 
-    public void beforeStateTransform(TransactionStatus transactionStatus)
+    /**
+     * Calls the before method of each callback of this transaction for the status it is changing to, and returns the
+     * callbacks whose before method returned. A change to COMMITTED or ABORTED ends on these objects, through
+     * {@link #afterStateTransform(List, TransactionStatus, String)} or {@link #abandonStateTransform}, rather than on
+     * what the registry holds by then: a callback can leave the registry while the status changes, as a routine load
+     * job stopped by another thread does. When a before method of such a change throws, the callbacks prepared before
+     * it are told that the change is abandoned.
+     */
+    public List<TxnStateChangeCallback> beforeStateTransform(TransactionStatus transactionStatus)
             throws TransactionException {
-        for (Long callbackId : getCallbackId()) {
-            // callback will pass to afterStateTransform since it may be deleted from
-            // GlobalTransactionMgr between beforeStateTransform and afterStateTransform
-            TxnStateChangeCallback callback = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                    .getCallbackFactory().getCallback(callbackId);
-            // before status changed
-            if (callback != null) {
-                switch (transactionStatus) {
-                    case ABORTED:
-                        callback.beforeAborted(this);
-                        break;
-                    case COMMITTED:
-                        callback.beforeCommitted(this);
-                        break;
-                    case PREPARED:
-                        callback.beforePrepared(this);
-                        break;
-                    default:
-                        break;
+        List<TxnStateChangeCallback> preparedCallbacks = new ArrayList<>();
+        boolean allPrepared = false;
+        try {
+            for (Long callbackId : getCallbackId()) {
+                TxnStateChangeCallback callback = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                        .getCallbackFactory().getCallback(callbackId);
+                // before status changed
+                if (callback != null) {
+                    switch (transactionStatus) {
+                        case ABORTED:
+                            callback.beforeAborted(this);
+                            break;
+                        case COMMITTED:
+                            callback.beforeCommitted(this);
+                            break;
+                        case PREPARED:
+                            callback.beforePrepared(this);
+                            break;
+                        default:
+                            break;
+                    }
+                    preparedCallbacks.add(callback);
+                } else if (callbackId > 0) {
+                    if (Objects.requireNonNull(transactionStatus) == TransactionStatus.COMMITTED
+                            && this.sourceType != LoadJobSourceType.BACKEND_STREAMING) {
+                        // BACKEND_STREAMING allows callback to be null
+                        // Maybe listener has been deleted. The txn need to be aborted later.
+                        throw new TransactionException(
+                                "Failed to commit txn when callback " + callbackId + "could not be found");
+                    }
                 }
-            } else if (callbackId > 0) {
-                if (Objects.requireNonNull(transactionStatus) == TransactionStatus.COMMITTED
-                        && this.sourceType != LoadJobSourceType.BACKEND_STREAMING) {
-                    // BACKEND_STREAMING allows callback to be null
-                    // Maybe listener has been deleted. The txn need to be aborted later.
-                    throw new TransactionException(
-                            "Failed to commit txn when callback " + callbackId + "could not be found");
+            }
+            allPrepared = true;
+        } finally {
+            if (!allPrepared && !preparedCallbacks.isEmpty()
+                    && (transactionStatus == TransactionStatus.COMMITTED
+                    || transactionStatus == TransactionStatus.ABORTED)) {
+                abandonStateTransform(preparedCallbacks, transactionStatus);
+            }
+        }
+        return preparedCallbacks;
+    }
+
+    /**
+     * Ends a change to COMMITTED or ABORTED on the callbacks that {@link #beforeStateTransform} returned for it. A
+     * callback still registered gets its after method. One that left the registry or was replaced in it meanwhile gets
+     * onStateTransformAbandoned instead: its after method would act on an object no longer in use, while what its
+     * before method kept must still be released. A callback that was registered only after beforeStateTransform looked
+     * for it, as a stream load task can be while its transaction is rolled back, gets its after method, as it did
+     * when the callbacks were looked up by id. A failing callback does not keep the later ones from being called; the
+     * first failure is thrown once all of them ran.
+     */
+    public void afterStateTransform(List<TxnStateChangeCallback> callbacks, TransactionStatus transactionStatus,
+                                    String txnStatusChangeReason) throws StarRocksException {
+        TxnStateCallbackFactory registry = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                .getCallbackFactory();
+        List<TxnStateChangeCallback> notifiedCallbacks = new ArrayList<>();
+        Set<Long> preparedCallbackIds = Sets.newHashSet();
+        for (TxnStateChangeCallback callback : callbacks) {
+            preparedCallbackIds.add(callback.getId());
+            if (registry.getCallback(callback.getId()) == callback) {
+                notifiedCallbacks.add(callback);
+            } else {
+                LOG.info("callback {} left the registry while transaction {} changed to {}",
+                        callback.getId(), transactionId, transactionStatus);
+                notifyAbandoned(callback, transactionStatus);
+            }
+        }
+        for (Long callbackId : getCallbackId()) {
+            if (!preparedCallbackIds.contains(callbackId)) {
+                TxnStateChangeCallback lateCallback = registry.getCallback(callbackId);
+                if (lateCallback != null) {
+                    notifiedCallbacks.add(lateCallback);
                 }
             }
         }
+        Throwable firstFailure = null;
+        for (TxnStateChangeCallback callback : notifiedCallbacks) {
+            try {
+                if (transactionStatus == TransactionStatus.COMMITTED) {
+                    callback.afterCommitted(this);
+                } else if (transactionStatus == TransactionStatus.ABORTED) {
+                    callback.afterAborted(this, txnStatusChangeReason);
+                }
+            } catch (Throwable t) {
+                if (firstFailure == null) {
+                    firstFailure = t;
+                } else if (t != firstFailure) {
+                    firstFailure.addSuppressed(t);
+                }
+            }
+        }
+        if (firstFailure != null) {
+            Throwables.throwIfInstanceOf(firstFailure, StarRocksException.class);
+            Throwables.throwIfUnchecked(firstFailure);
+            throw new IllegalStateException(firstFailure);
+        }
     }
 
+    // Calls the after method of each callback registered now: for PREPARED, where no callback keeps anything from its
+    // before method, and for VISIBLE, which has no before step.
     public void afterStateTransform(TransactionStatus transactionStatus, boolean txnOperated,
                                     String txnStatusChangeReason)
             throws StarRocksException {
@@ -982,6 +1108,29 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
                         break;
                 }
             }
+        }
+    }
+
+    /**
+     * Ends a change to COMMITTED or ABORTED that {@link #beforeStateTransform} started and that will not reach
+     * {@link #afterStateTransform(List, TransactionStatus, String)}, so the callbacks it returned can release what they
+     * kept for their after methods. Callers run this in a finally block, so it does not throw: a failing callback must
+     * not hide the error that stopped the change.
+     */
+    public void abandonStateTransform(List<TxnStateChangeCallback> callbacks, TransactionStatus transactionStatus) {
+        LOG.warn("transaction {} did not reach {} after its callbacks were prepared for it",
+                transactionId, transactionStatus);
+        for (TxnStateChangeCallback callback : callbacks) {
+            notifyAbandoned(callback, transactionStatus);
+        }
+    }
+
+    private void notifyAbandoned(TxnStateChangeCallback callback, TransactionStatus transactionStatus) {
+        try {
+            callback.onStateTransformAbandoned(this, transactionStatus);
+        } catch (Throwable t) {
+            LOG.warn("callback {} failed to abandon the change of transaction {} to {}",
+                    callback.getId(), transactionId, transactionStatus, t);
         }
     }
 
@@ -1725,5 +1874,202 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
                     + " its txn logs cannot be found and its publish fails. ADMIN SKIP COMMITTED TRANSACTION {}"
                     + " unblocks the partitions it writes, without its data.", transactionId, transactionId);
         }
+    }
+
+    public TransactionStatePB toProto() {
+        TransactionStatePB.Builder builder = TransactionStatePB.newBuilder();
+        builder.setDbId(dbId);
+        if (tableIdList != null) {
+            builder.setTableIdList(ProtoLists.int64List(tableIdList));
+        }
+        builder.setTransactionId(transactionId);
+        if (label != null) {
+            builder.setLabel(label);
+        }
+        ProtoMaps.forEachNonNull(idToTableCommitInfos, (tableId, info) -> builder.addTableCommitInfos(info.toProto()));
+        if (txnCoordinator != null) {
+            builder.setTxnCoordinator(txnCoordinator.toProto());
+        }
+        if (transactionStatus != null) {
+            builder.setTransactionStatus(ProtoEnums.toProto(transactionStatus, TransactionStatePB.TransactionStatus.class));
+        }
+        if (sourceType != null) {
+            builder.setSourceType(ProtoEnums.toProto(sourceType, LoadJobSourceTypePB.class, "LOAD_JOB_SOURCE_TYPE_"));
+        }
+        builder.setPrepareTime(prepareTime);
+        builder.setPreparedTime(preparedTime);
+        builder.setCommitTime(commitTime);
+        builder.setFinishTime(finishTime);
+        if (reason != null) {
+            builder.setReason(reason);
+        }
+        builder.setGlobalTransactionId(globalTransactionId);
+        builder.setNewFinish(newFinish);
+        if (finishState != null) {
+            builder.setFinishState(finishState.toProto());
+        }
+        if (errorReplicas != null) {
+            builder.setErrorReplicas(ProtoLists.int64List(errorReplicas));
+        }
+        if (unknownReplicas != null) {
+            builder.setUnknownReplicas(ProtoLists.int64List(unknownReplicas));
+        }
+        builder.setUseCombinedTxnLog(useCombinedTxnLog);
+        builder.setIsNoOpPublish(isNoOpPublish);
+        if (noOpPublishReason != null) {
+            builder.setNoOpPublishReason(noOpPublishReason);
+        }
+        if (loadIds != null) {
+            builder.setLoadIds(TransactionLoadIdsPB.newBuilder().addAllValues(loadIds.stream().filter(Objects::nonNull)
+                    .map(TransactionState::loadIdToProto).collect(Collectors.toList())).build());
+        }
+        long legacyCallbackId = callbackId;
+        if (legacyCallbackId == -1 && callbackIdList != null) {
+            legacyCallbackId = callbackIdList.stream().filter(Objects::nonNull).findFirst().orElse(legacyCallbackId);
+        }
+        builder.setCallbackId(legacyCallbackId);
+        if (callbackIdList != null) {
+            builder.setCallbackIdList(ProtoLists.int64List(callbackIdList));
+        }
+        builder.setTimeoutMs(timeoutMs);
+        builder.setPreparedTimeoutMs(preparedTimeoutMs);
+        if (txnCommitAttachment != null) {
+            builder.setTxnCommitAttachment(txnCommitAttachment.toProto());
+        }
+        builder.setWarehouseId(warehouseId);
+        if (computeResource != null) {
+            builder.setComputeResource(computeResource.toProto());
+        }
+        ProtoMaps.forEachNonNull(loadedTblPartitionIndexes, (tableId, partitions) -> {
+            LoadedTableIndexesPB.Builder indexes = LoadedTableIndexesPB.newBuilder().setTableId(tableId);
+            ProtoMaps.forEachNonNull(partitions, (partitionId, ids) -> indexes.putPartitionIndexes(partitionId,
+                    ProtoLists.int64List(ids)));
+            builder.addLoadedTableIndexes(indexes);
+        });
+        return builder.build();
+    }
+
+    public static TransactionState fromProto(TransactionStatePB pb) {
+        Preconditions.checkArgument(pb.hasTransactionStatus(), "missing status for transaction %s", pb.getTransactionId());
+        TransactionState value = new TransactionState();
+        if (pb.hasDbId()) {
+            value.dbId = pb.getDbId();
+        }
+        if (pb.hasTableIdList()) {
+            value.tableIdList = new ArrayList<>(pb.getTableIdList().getValuesList());
+        }
+        if (pb.hasTransactionId()) {
+            value.transactionId = pb.getTransactionId();
+        }
+        if (pb.hasLabel()) {
+            value.label = pb.getLabel();
+        }
+        pb.getTableCommitInfosList().forEach(info -> value.idToTableCommitInfos.put(
+                info.getTableId(), TableCommitInfo.fromProto(info)));
+        if (pb.hasTxnCoordinator()) {
+            TxnCoordinator coordinator = TxnCoordinator.fromProto(pb.getTxnCoordinator());
+            if (coordinator.sourceType != null) {
+                value.txnCoordinator = coordinator;
+            } else {
+                LOG.warn("Keeping the default coordinator for transaction {} with an unknown coordinator type in image",
+                        value.transactionId);
+            }
+        }
+        value.transactionStatus = ProtoEnums.fromProto(pb.getTransactionStatus(), pb.getTransactionStatusValue(),
+                TransactionStatus.class, TransactionStatus.UNKNOWN);
+        if (pb.hasSourceType()) {
+            LoadJobSourceType type = ProtoEnums.fromProto(pb.getSourceType(), pb.getSourceTypeValue(),
+                    LoadJobSourceType.class, "LOAD_JOB_SOURCE_TYPE_", null);
+            if (type != null) {
+                value.sourceType = type;
+            } else if (!value.transactionStatus.isFinalStatus()) {
+                // A future source can require a different publish protocol.
+                value.transactionStatus = TransactionStatus.UNKNOWN;
+            }
+        }
+        if (pb.hasPrepareTime()) {
+            value.prepareTime = pb.getPrepareTime();
+        }
+        if (pb.hasPreparedTime()) {
+            value.preparedTime = pb.getPreparedTime();
+        }
+        if (pb.hasCommitTime()) {
+            value.commitTime = pb.getCommitTime();
+        }
+        if (pb.hasFinishTime()) {
+            value.finishTime = pb.getFinishTime();
+        }
+        if (pb.hasReason()) {
+            value.reason = pb.getReason();
+        }
+        if (pb.hasGlobalTransactionId()) {
+            value.globalTransactionId = pb.getGlobalTransactionId();
+        }
+        if (pb.hasNewFinish()) {
+            value.newFinish = pb.getNewFinish();
+        }
+        if (pb.hasFinishState()) {
+            value.finishState = TxnFinishState.fromProto(pb.getFinishState());
+        }
+        if (pb.hasErrorReplicas()) {
+            value.errorReplicas = new HashSet<>(pb.getErrorReplicas().getValuesList());
+        }
+        if (pb.hasUnknownReplicas()) {
+            value.unknownReplicas = new HashSet<>(pb.getUnknownReplicas().getValuesList());
+        }
+        if (pb.hasUseCombinedTxnLog()) {
+            value.useCombinedTxnLog = pb.getUseCombinedTxnLog();
+        }
+        if (pb.hasIsNoOpPublish()) {
+            value.isNoOpPublish = pb.getIsNoOpPublish();
+        }
+        if (pb.hasNoOpPublishReason()) {
+            value.noOpPublishReason = pb.getNoOpPublishReason();
+        }
+        if (pb.hasLoadIds()) {
+            value.loadIds = pb.getLoadIds().getValuesList().stream()
+                    .map(TransactionState::loadIdFromProto).collect(Collectors.toList());
+        }
+        if (pb.hasCallbackId()) {
+            value.callbackId = pb.getCallbackId();
+        }
+        if (pb.hasCallbackIdList()) {
+            value.callbackIdList = new ArrayList<>(pb.getCallbackIdList().getValuesList());
+        }
+        if (pb.hasTimeoutMs()) {
+            value.timeoutMs = pb.getTimeoutMs();
+        }
+        if (pb.hasPreparedTimeoutMs()) {
+            value.preparedTimeoutMs = pb.getPreparedTimeoutMs();
+        }
+        if (pb.hasTxnCommitAttachment()) {
+            value.txnCommitAttachment = TxnCommitAttachment.fromProto(pb.getTxnCommitAttachment());
+        }
+        if (pb.hasWarehouseId()) {
+            value.warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasComputeResource()) {
+            value.computeResource = ComputeResource.fromProto(pb.getComputeResource());
+        }
+        pb.getLoadedTableIndexesList().forEach(indexes -> {
+            Map<Long, List<Long>> partitions = new HashMap<>();
+            indexes.getPartitionIndexesMap().forEach((id, ids) -> partitions.put(id, new ArrayList<>(ids.getValuesList())));
+            value.loadedTblPartitionIndexes.put(indexes.getTableId(), partitions);
+        });
+        if (value.transactionStatus == TransactionStatus.COMMITTED && value.hasLostLoadIds()
+                && !GlobalStateMgr.isCheckpointThread()) {
+            LOG.warn("Transaction {} was committed by an FE that persisted the load ids of its statements as 0, so"
+                    + " its txn logs cannot be found and its publish fails. ADMIN SKIP COMMITTED TRANSACTION {}"
+                    + " unblocks the partitions it writes, without its data.", value.transactionId, value.transactionId);
+        }
+        return value;
+    }
+
+    private static TransactionLoadIdPB loadIdToProto(LoadId id) {
+        return TransactionLoadIdPB.newBuilder().setHi(id.hi).setLo(id.lo).build();
+    }
+
+    private static LoadId loadIdFromProto(TransactionLoadIdPB pb) {
+        return new LoadId(pb.getHi(), pb.getLo());
     }
 }

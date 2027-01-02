@@ -17,10 +17,13 @@ package com.starrocks.sql.optimizer.transformer;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.SqlFunction;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
@@ -219,7 +222,7 @@ public final class SqlToScalarOperatorTranslator {
     }
 
     public static ScalarOperator translate(Expr expression) {
-        IgnoreSlotVisitor visitor = new IgnoreSlotVisitor();
+        IgnoreSlotVisitor visitor = new IgnoreSlotVisitor(expression);
         return visitor.visit(expression, new Context());
     }
 
@@ -321,6 +324,10 @@ public final class SqlToScalarOperatorTranslator {
             this.cteContext = cteContext;
             this.builder = builder;
             this.subqueryPlaceholders = subqueryPlaceholders;
+        }
+
+        protected boolean isInLambdaScope() {
+            return expressionMapping.getScope().isLambdaScope();
         }
 
         @Override
@@ -664,6 +671,15 @@ public final class SqlToScalarOperatorTranslator {
                 throw new SemanticException("multi-column IN predicate is only supported for subquery expressions");
 
             }
+            // like the single-column IN: a subquery on the left side would be translated without a plan builder
+            // and failed with a NullPointerException
+            List<Expr> lhsSubQueries = Lists.newArrayList();
+            for (int i = 0; i < node.getNumberOfColumns(); ++i) {
+                node.getChild(i).collect(Subquery.class, lhsSubQueries);
+            }
+            if (!lhsSubQueries.isEmpty()) {
+                throw new SemanticException("Subquery in left-side child of in-predicate is not supported");
+            }
             QueryStatement queryStatement = ((Subquery) node.getChild(node.getNumberOfColumns())).getQueryStatement();
             LogicalPlan subqueryPlan = getSubqueryPlan(queryStatement);
             List<ColumnRefOperator> leftCorrelationColumns = Lists.newArrayList();
@@ -718,17 +734,18 @@ public final class SqlToScalarOperatorTranslator {
         @Override
         public ScalarOperator visitInPredicate(InPredicate node, Context context)
                 throws SemanticException {
-            List<Expr> lhsSubQueries = Lists.newArrayList();
-            node.getChild(0).collect(Subquery.class, lhsSubQueries);
-            if (!lhsSubQueries.isEmpty()) {
-                throw new SemanticException("Subquery in left-side child of in-predicate is not supported");
-            }
-
             if (!(node.getChild(1) instanceof Subquery)) {
+                // a literal IN list: a scalar subquery on either side is planned like anywhere else
                 return new InPredicateOperator(node.isNotIn(),
                         node.getChildren().stream()
                                 .map(child -> visit(child, context))
                                 .toArray(ScalarOperator[]::new));
+            }
+
+            List<Expr> lhsSubQueries = Lists.newArrayList();
+            node.getChild(0).collect(Subquery.class, lhsSubQueries);
+            if (!lhsSubQueries.isEmpty()) {
+                throw new SemanticException("Subquery in left-side child of in-predicate is not supported");
             }
 
             QueryStatement queryStatement = ((Subquery) node.getChild(1)).getQueryStatement();
@@ -785,7 +802,7 @@ public final class SqlToScalarOperatorTranslator {
                     .toArray(ScalarOperator[]::new);
 
             if (LikePredicate.Operator.LIKE.equals(node.getOp())) {
-                return new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, children);
+                return new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, node.hasExplicitEscape(), children);
             } else {
                 return new LikePredicateOperator(LikePredicateOperator.LikeType.REGEXP, children);
             }
@@ -799,7 +816,25 @@ public final class SqlToScalarOperatorTranslator {
                     .map(child -> visit(child, context.clone(node)))
                     .toArray(ScalarOperator[]::new);
             MatchExpr.MatchOperator matchOperator = node.getMatchOperator();
-            return new MatchExprOperator(matchOperator, children);
+            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(matchOperator, children[0]),
+                    children);
+        }
+
+        /**
+         * Returns the properties of the GIN index on the base column a MATCH reads (MatchGinProperties.resolve).
+         * Returns null when the operand is not traced to a base column (e.g. a CTE or UNION output); a MATCH
+         * pushed down to a scan gets them there (MatchGinProperties.bindToScan).
+         */
+        private Map<String, String> resolveMatchGinProperties(MatchExpr.MatchOperator matchOperator,
+                                                              ScalarOperator left) {
+            if (!(left instanceof ColumnRefOperator) || columnRefFactory == null) {
+                return null;
+            }
+            Pair<Table, Column> tableAndColumn = columnRefFactory.getTableAndColumn((ColumnRefOperator) left);
+            if (tableAndColumn == null || tableAndColumn.first == null || tableAndColumn.second == null) {
+                return null;
+            }
+            return MatchGinProperties.resolve(matchOperator, tableAndColumn.first, tableAndColumn.second);
         }
 
         @Override
@@ -878,7 +913,7 @@ public final class SqlToScalarOperatorTranslator {
         @Override
         public ScalarOperator visitCastExpr(CastExpr node, Context context) {
             return new CastOperator(node.getType(), visit(node.getChild(0), context.clone(node)),
-                    node.isImplicit());
+                    node.isImplicit(), node.keepsDecimalOverflow());
         }
 
         @Override
@@ -1044,14 +1079,28 @@ public final class SqlToScalarOperatorTranslator {
     }
 
     static class IgnoreSlotVisitor extends Visitor {
-        public IgnoreSlotVisitor() {
+        public IgnoreSlotVisitor(Expr expression) {
             super(new ExpressionMapping(new Scope(RelationId.anonymous(), new RelationFields())),
                     new ColumnRefFactory(), Collections.emptyList(),
                     null, null, null, null);
+            // The analyzed slots keep their ids, so the column refs this translation creates, e.g. for lambda
+            // arguments, must not take one of them: the BE evaluates a lambda in a chunk that holds both its
+            // arguments and the slots its body reads.
+            List<SlotRef> slots = Lists.newArrayList();
+            expression.collect(SlotRef.class, slots);
+            for (SlotRef slot : slots) {
+                if (slot.getDesc() != null) {
+                    columnRefFactory.reserveIdsUpTo(slot.getSlotId().asInt());
+                }
+            }
         }
 
         @Override
         public ScalarOperator visitSlot(SlotRef node, Context context) {
+            if (!node.isAnalyzed() && isInLambdaScope()) {
+                // a lambda argument read in its body
+                return super.visitSlot(node, context);
+            }
             if (!node.isAnalyzed()) {
                 // IgnoreSlotVisitor is for compatibility with some old Analyze logic that has not been migrated.
                 // So if you need to visit SlotRef here, it must be the case where the old version of analyzed is true

@@ -84,14 +84,16 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
         }
 
         // Remove same type casts, except explicit bounded CHAR casts: declared string lengths are not
-        // runtime bounds (e.g. VARCHAR(N) casts preserve oversized values).
+        // runtime bounds (e.g. VARCHAR(N) casts preserve oversized values). Nor the casts that check the precision
+        // of a DECIMAL in an ARRAY, MAP or STRUCT: matchesType ignores it (ARRAY<DECIMAL32(9, 0)> matches
+        // ARRAY<DECIMAL32(3, 0)>).
         if (operator.getType().isDecimalOfAnyVersion()) {
             if (operator.getType().getPrimitiveType().equals(operator.getChild(0).getType().getPrimitiveType())
                     && operator.getType().equals(operator.getChild(0).getType())) {
                 return inheritVarcharLengthAfterReduceCast(operator);
             }
         } else if (operator.getType().matchesType(operator.getChild(0).getType())
-                && !operator.isTruncatingCharCast()) {
+                && !operator.isTruncatingCharCast() && !operator.checksDecimalPrecision()) {
             return inheritVarcharLengthAfterReduceCast(operator);
         }
 
@@ -172,7 +174,9 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
 
         // cascaded cast cannot be reduced if middle type's size is smaller than two sides
         // e.g. cast(cast(smallint as tinyint) as int)
-        if (parentSlotSize > childSlotSize && childSlotSize < grandChildSlotSize) {
+        // a FLOAT or DOUBLE is as wide as a BIGINT here, but it does not overflow where the BIGINT does:
+        // cast(cast(largeint as bigint) as double) is NULL for a LARGEINT out of the range of BIGINT
+        if (childSlotSize < grandChildSlotSize && (parentSlotSize > childSlotSize || parent.isFloatingPointType())) {
             return false;
         }
 
@@ -183,7 +187,12 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
 
     // float -> integral truncates; integral -> float and double -> float round.
     // e.g. cast(cast(100 / 3 as bigint) as varchar) must stay '33', not '33.333333333333336'
+    // x -> boolean maps every non-zero value to 1.
+    // e.g. cast(cast(2 as boolean) as int) must stay 1, not 2
     private static boolean isValueChangingCast(Type from, Type to) {
+        if (to.isBoolean()) {
+            return !from.isBoolean();
+        }
         if (from.isFloatingPointType()) {
             return !to.isFloatingPointType() || mantissaBits(from) > mantissaBits(to);
         }

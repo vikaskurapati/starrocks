@@ -115,6 +115,18 @@ public class Authorizer {
                 .checkAIProviderAction(context, provider, privilegeType);
     }
 
+    public static void checkAIProviderAction(ConnectContext context, String providerName, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        getInstance().getAccessControlOrDefault(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME)
+                .checkAIProviderAction(context, providerName, privilegeType);
+    }
+
+    public static void checkAnyActionOnAIProvider(ConnectContext context, String providerName)
+            throws AccessDeniedException {
+        getInstance().getAccessControlOrDefault(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME)
+                .checkAnyActionOnAIProvider(context, providerName);
+    }
+
     public static void checkSystemAction(ConnectContext context, PrivilegeType privilegeType)
             throws AccessDeniedException {
         getInstance().getAccessControlOrDefault(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME)
@@ -165,8 +177,13 @@ public class Authorizer {
 
     public static void checkTableAction(ConnectContext context, String catalog, String db,
                                         String table, PrivilegeType privilegeType) throws AccessDeniedException {
+        checkTableAction(context, catalog, db, table, null, privilegeType);
+    }
+
+    private static void checkTableAction(ConnectContext context, String catalog, String db, String table,
+                                         Table resolvedTable, PrivilegeType privilegeType) throws AccessDeniedException {
         TableName tableName = new TableName(catalog, db, table);
-        if (isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType, null)) {
+        if (isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType, resolvedTable)) {
             return;
         }
         // Selected with the caller's catalog name rather than the normalized one on tableName: under
@@ -312,7 +329,12 @@ public class Authorizer {
                 if (privilegeType == null) {
                     checkAnyActionOnTable(context, new TableName(tbl.getCatalogName(), dbName, tbl.getName()));
                 } else {
-                    checkTableAction(context, dbName, tbl.getName(), privilegeType);
+                    // A table created with ENGINE=HIVE and the like lives in default_catalog, but reports the
+                    // resource mapping catalog behind it, which is no name to authorize against.
+                    String catalog = CatalogMgr.isExternalCatalog(tbl.getCatalogName()) ? tbl.getCatalogName()
+                            : InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
+                    checkTableAction(context, catalog, dbName, tbl.getName(),
+                            tbl instanceof Table table ? table : null, privilegeType);
                 }
                 break;
             case MATERIALIZED_VIEW:

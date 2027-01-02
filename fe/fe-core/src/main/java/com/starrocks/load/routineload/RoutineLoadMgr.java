@@ -45,6 +45,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.DebugUtil;
@@ -57,11 +58,19 @@ import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.RoutineLoadOperation;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.RoutineLoadJobPB;
+import com.starrocks.persist.proto.RoutineLoadMgrPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
@@ -83,6 +92,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -172,6 +182,70 @@ public class RoutineLoadMgr implements Writable, MemoryTrackable {
                 }
             }
             return nodeId;
+        } finally {
+            slotLock.unlock();
+        }
+    }
+
+    /**
+     * Takes task slots for the instances of a coordinated round, one slot per instance. Instance i takes a slot on
+     * {@code preferredNodeIds.get(i)} when it is not -1 and has room, so an instance stays on the node of its
+     * previous round; the others take the node with the fewest tasks. Only {@code eligibleNodeIds} are used.
+     * Returns the node of each instance in order, -1 for an instance that found no slot.
+     */
+    public List<Long> takeNodeSlots(long warehouseId, long jobId, List<Long> preferredNodeIds,
+                                    Set<Long> eligibleNodeIds) {
+        slotLock.lock();
+        try {
+            List<Long> taken = Lists.newArrayList(Collections.nCopies(preferredNodeIds.size(), -1L));
+            Map<Long, Integer> nodeMap = warehouseNodeTasksNum.get(warehouseId);
+            Map<Long, Set<Long>> nodeToJobs = warehouseNodeToJobs.get(warehouseId);
+            if (nodeMap == null || nodeToJobs == null) {
+                return taken;
+            }
+            for (int i = 0; i < preferredNodeIds.size(); i++) {
+                long nodeId = preferredNodeIds.get(i);
+                Integer taskNum = nodeMap.get(nodeId);
+                if (nodeId != -1L && eligibleNodeIds.contains(nodeId) && taskNum != null
+                        && taskNum < Config.max_routine_load_task_num_per_be) {
+                    nodeMap.put(nodeId, taskNum + 1);
+                    nodeToJobs.computeIfAbsent(nodeId, k -> Sets.newHashSet()).add(jobId);
+                    taken.set(i, nodeId);
+                }
+            }
+            for (int i = 0; i < taken.size(); i++) {
+                if (taken.get(i) != -1L) {
+                    continue;
+                }
+                long nodeId = -1L;
+                int minTasksNum = Integer.MAX_VALUE;
+                for (Map.Entry<Long, Integer> entry : nodeMap.entrySet()) {
+                    if (eligibleNodeIds.contains(entry.getKey())
+                            && entry.getValue() < Config.max_routine_load_task_num_per_be
+                            && entry.getValue() < minTasksNum) {
+                        nodeId = entry.getKey();
+                        minTasksNum = entry.getValue();
+                    }
+                }
+                if (nodeId == -1L) {
+                    break;
+                }
+                nodeMap.put(nodeId, minTasksNum + 1);
+                nodeToJobs.computeIfAbsent(nodeId, k -> Sets.newHashSet()).add(jobId);
+                taken.set(i, nodeId);
+            }
+            return taken;
+        } finally {
+            slotLock.unlock();
+        }
+    }
+
+    // the nodes that take routine load tasks of a warehouse
+    public Set<Long> getSlotNodeIds(long warehouseId) {
+        slotLock.lock();
+        try {
+            Map<Long, Integer> nodeMap = warehouseNodeTasksNum.get(warehouseId);
+            return nodeMap == null ? Sets.newHashSet() : Sets.newHashSet(nodeMap.keySet());
         } finally {
             slotLock.unlock();
         }
@@ -832,5 +906,35 @@ public class RoutineLoadMgr implements Writable, MemoryTrackable {
             readUnlock();
         }
         return result;
+    }
+
+    private void loadJob(RoutineLoadJob routineLoadJob) {
+        if (routineLoadJob.needRemove()) {
+            LOG.info("discard expired job [{}]", routineLoadJob.getId());
+            return;
+        }
+        putJob(routineLoadJob);
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ROUTINE_LOAD_MGR)) {
+            writer.writeManager(RoutineLoadMgrPB.getDefaultInstance());
+            for (RoutineLoadJob job : idToRoutineLoadJob.values()) {
+                writer.writeEntry(job.toProto());
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.ROUTINE_LOAD_MGR, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        reader.readManager(RoutineLoadMgrPB.parser());
+        try {
+            reader.readEntries(RoutineLoadJobPB.parser(), pb -> loadJob(RoutineLoadJob.fromProto(pb)));
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid ROUTINE_LOAD_MGR entry", e);
+        }
     }
 }

@@ -45,10 +45,13 @@ import mockit.Expectations;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class FoldConstantsRuleTest {
     private final FoldConstantsRule rule = new FoldConstantsRule();
@@ -170,6 +173,93 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
+    public void applyCastForWriteOfDecimal() {
+        Type decimal72 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 7, 2);
+        ArrayType arrayType = new ArrayType(decimal72);
+        assertEquals(ConstantOperator.createNull(decimal72),
+                rule.apply(new CastOperator(decimal72, ConstantOperator.createInt(45447405), true), null));
+        // The BE does not make an overflow of a cast for a write NULL
+        ConstantOperator overflow = ConstantOperator.createInt(45447405);
+        CastOperator scalar = new CastOperator(decimal72, overflow, true, true);
+        assertEquals(scalar, rule.apply(scalar, null));
+        CastOperator array = new CastOperator(arrayType, new ArrayOperator(new ArrayType(IntegerType.INT), false,
+                Lists.newArrayList(ConstantOperator.createInt(1), overflow)), true, true);
+        assertEquals(array, rule.apply(array, null));
+        // The sink sees a value that is past the precision only
+        for (int value : List.of(1, 123456)) {
+            assertEquals(ConstantOperator.createDecimal(new BigDecimal(value), decimal72),
+                    rule.apply(new CastOperator(decimal72, ConstantOperator.createInt(value), true, true), null));
+        }
+        assertEquals(ConstantOperator.createNull(decimal72), rule.apply(
+                new CastOperator(decimal72, ConstantOperator.createNull(IntegerType.INT), true, true), null));
+    }
+
+    @Test
+    public void applyCastToDecimalPastPrecision() {
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        Type decimal5 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 5, 2);
+        // A DECIMAL holds as many digits as its precision: an explicit cast of a value with more is NULL, as in
+        // the BE, though the type's storage (DECIMAL32) holds more
+        assertEquals(ConstantOperator.createNull(decimal3),
+                rule.apply(new CastOperator(decimal3, ConstantOperator.createVarchar("99999")), null));
+        assertEquals(ConstantOperator.createNull(decimal5),
+                rule.apply(new CastOperator(decimal5, ConstantOperator.createInt(100003)), null));
+        // 999.995 rounds to 1000.00
+        assertEquals(ConstantOperator.createNull(decimal5),
+                rule.apply(new CastOperator(decimal5, ConstantOperator.createVarchar("999.995")), null));
+        assertEquals(ConstantOperator.createDecimal(new BigDecimal("999.99"), decimal5),
+                rule.apply(new CastOperator(decimal5, ConstantOperator.createVarchar("999.994")), null));
+        // An implicit cast keeps the value, for the sink to check
+        assertEquals(ConstantOperator.createDecimal(new BigDecimal("99999"), decimal3),
+                rule.apply(new CastOperator(decimal3, ConstantOperator.createVarchar("99999"), true), null));
+        // The BE rounds the binary value of a DOUBLE, 9.99499..., to 9.99, so the FE, which rounds 9.995 to 10.00,
+        // leaves that cast to the BE
+        Type decimal32 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 2);
+        CastOperator doubleCast = new CastOperator(decimal32, ConstantOperator.createDouble(9.995));
+        assertEquals(doubleCast, rule.apply(doubleCast, null));
+        // As in the BE, a cast between fully compatible types is not checked: the planner takes it for one that
+        // gives no NULL
+        Type decimal53 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 5, 3);
+        assertEquals(ConstantOperator.createDecimal(new BigDecimal("999.99"), decimal53),
+                rule.apply(new CastOperator(decimal53,
+                        ConstantOperator.createDecimal(new BigDecimal("999.99"), decimal5)), null));
+    }
+
+    @Test
+    public void applyCastToDecimalArrayPastPrecision() {
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        ArrayOperator input = new ArrayOperator(new ArrayType(IntegerType.INT), false,
+                Lists.newArrayList(ConstantOperator.createInt(9999), ConstantOperator.createInt(999)));
+        // An explicit cast checks each element against the precision, as the BE does
+        ScalarOperator explicit = rule.apply(new CastOperator(new ArrayType(decimal3), input), null);
+        assertEquals(ConstantOperator.createNull(decimal3), explicit.getChild(0));
+        assertEquals(ConstantOperator.createDecimal(new BigDecimal("999"), decimal3), explicit.getChild(1));
+        // An implicit cast keeps the values, for the sink to check
+        ScalarOperator implicit = rule.apply(new CastOperator(new ArrayType(decimal3), input, true), null);
+        assertEquals(ConstantOperator.createDecimal(new BigDecimal("9999"), decimal3), implicit.getChild(0));
+    }
+
+    @Test
+    public void arrayFunctionKeepsDecimalCastLeftToTheBe() {
+        // An explicit cast of 9999 to DECIMAL(3, 0) still here was left for the BE (with ERROR_IF_OVERFLOW it raises
+        // an error): array_min must not fold the INT elements under it
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        ArrayOperator input = new ArrayOperator(new ArrayType(IntegerType.INT), false,
+                Lists.newArrayList(ConstantOperator.createInt(9999)));
+        ScalarOperator cast = new CastOperator(new ArrayType(decimal3), input);
+        ScalarOperator result = rule.apply(new CallOperator("array_min", decimal3, List.of(cast)), null);
+        assertTrue(isArrayMin(result), result.toString());
+        // An implicit cast keeps the values, so the elements are folded as before
+        ScalarOperator implicit = new CastOperator(new ArrayType(decimal3), input, true);
+        ScalarOperator folded = rule.apply(new CallOperator("array_min", decimal3, List.of(implicit)), null);
+        assertFalse(isArrayMin(folded), folded.toString());
+    }
+
+    private static boolean isArrayMin(ScalarOperator operator) {
+        return operator instanceof CallOperator && "array_min".equals(((CallOperator) operator).getFnName());
+    }
+
+    @Test
     public void applyCast() {
         CastOperator cast1 = new CastOperator(BooleanType.BOOLEAN, ConstantOperator.createNull(NullType.NULL));
         assertEquals(OB_NULL, rule.apply(cast1, null));
@@ -200,6 +290,84 @@ public class FoldConstantsRuleTest {
         // cast(96.1 as int)-> 96
         CastOperator cast8 = new CastOperator(IntegerType.INT, ConstantOperator.createDouble(96.1));
         assertEquals(ConstantOperator.createInt(96), rule.apply(cast8, null));
+    }
+
+    @Test
+    public void foldSpaceSeparatedTimestampWithOffsetPreservesWallClock() {
+        for (String offset : List.of("+00:00", "+05:30", "-07:00")) {
+            for (boolean implicit : new boolean[] {false, true}) {
+                for (String fraction : List.of("", ".2", ".205", ".205260")) {
+                    String value = "2026-10-20 08:42:44" + fraction + offset;
+                    ScalarOperator cast = new CastOperator(DateType.DATETIME,
+                            ConstantOperator.createVarchar(value), implicit);
+                    LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
+                    assertEquals(ConstantOperator.createDatetime(expected), rule.apply(cast, null), value);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedSpaceSeparatedTimestampCastsRemainUnfolded() {
+        for (String value : List.of(
+                "2026-02-30 08:42:44.205260+00:00",
+                "2026-10-20 24:42:44.205260+00:00",
+                "2026-10-20 08:42:44.205260+19:00",
+                "2026-10-20 08:42:44.205260+00:60",
+                "+02026-10-20 08:42:44.205260+00:00",
+                "2026-10-20 08:42:44.205260+00:00junk",
+                "2026-10-20 08:42:44.2052601+00:00")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
+    public void foldUtcTimestampCastsPreservesWallClock() {
+        for (String fraction : List.of("", ".2", ".20", ".205", ".2052", ".20526", ".205260")) {
+            String value = "2026-10-20 08:42:44" + fraction + " UTC";
+            LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
+            for (boolean implicit : new boolean[] {false, true}) {
+                ScalarOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value), implicit);
+                assertEquals(ConstantOperator.createDatetime(expected), rule.apply(cast, null), value);
+                ScalarOperator dateCast = new CastOperator(DateType.DATE, ConstantOperator.createVarchar(value), implicit);
+                assertEquals(ConstantOperator.createDate(expected.toLocalDate().atStartOfDay()),
+                        rule.apply(dateCast, null), value);
+            }
+        }
+    }
+
+    @Test
+    public void foldDateOnlyUtcCastsToMidnight() {
+        for (String date : List.of("0001-01-01", "2000-02-29", "2026-10-27", "2026-11-03", "9999-12-31")) {
+            LocalDateTime expected = LocalDate.parse(date).atStartOfDay();
+            for (boolean implicit : new boolean[] {false, true}) {
+                for (DateType type : List.of(DateType.DATE, DateType.DATETIME)) {
+                    CastOperator cast = new CastOperator(type, ConstantOperator.createVarchar(date + " UTC"), implicit);
+                    assertEquals(type.isDate() ? ConstantOperator.createDate(expected)
+                                    : ConstantOperator.createDatetime(expected), rule.apply(cast, null), date);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedDateOnlyUtcCastsRemainUnfolded() {
+        for (String value : List.of("2026-02-29 UTC", "1900-02-29 UTC", "0000-01-01 UTC", "2026-10-27 utc",
+                "2026-10-27 UTCjunk", "2026-10-27 UTC+00:00", "2026-10-27  UTC", "2026-10-27 Asia/Kolkata")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
+    public void unsupportedUtcTimestampCastsRemainUnfolded() {
+        for (String value : List.of("2026-02-30 08:42:44 UTC", "2026-10-20 24:00:00 UTC",
+                "2026-10-20 08:42:44.2052601 UTC", "2026-10-20 08:42:44 UTCjunk",
+                "0000-01-01 00:00:00 UTC", "2026-10-20 08:42:44 America/Los_Angeles")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
     }
 
     @Test
@@ -301,7 +469,7 @@ public class FoldConstantsRuleTest {
     @Test
     public void applyLikeFolding() {
         // Values below are what the FE Parser produces after the first layer of string-literal
-        // escaping (AstBuilder.escapeBackSlash). Java string mapping:
+        // escaping (AstBuilderUtils.decodeStringLiteral). Java string mapping:
         //   SQL 'a\\b'   → Java "a\\b"  (3 chars: a, \, b)
         //   SQL 'a\\\\b' → Java "a\\\\b" (4 chars: a, \, \, b)
         //   SQL '100\\%' → Java "100\\%" (5 chars: 1,0,0,\,%) — Parser keeps \% intact

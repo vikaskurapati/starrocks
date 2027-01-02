@@ -18,15 +18,21 @@ import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.planner.HdfsScanNode;
+import com.starrocks.planner.OlapScanNode;
+import com.starrocks.planner.SelectNode;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.CTEProperty;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.rule.RuleSet;
 import com.starrocks.sql.optimizer.rule.transformation.JoinAssociativityRule;
 import com.starrocks.thrift.TExplainLevel;
@@ -38,6 +44,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.stream.Stream;
 
 public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
@@ -190,7 +198,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS54() throws Exception {
         Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds54"));
         // Check the size of the left and right tables
-        Assertions.assertTrue(replayPair.second.contains("51:NESTLOOP JOIN\n" +
+        Assertions.assertTrue(replayPair.second.contains("52:NESTLOOP JOIN\n" +
                 "  |  join op: INNER JOIN\n" +
                 "  |  other join predicates: cast([208: d_month_seq, INT, true] as BIGINT) <= [291: expr, BIGINT, " +
                 "true]\n" +
@@ -199,12 +207,12 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                 "  |  * d_date_sk-->[2415022.0, 2488070.0, 0.0, 4.0, 18262.25] ESTIMATE\n" +
                 "  |  * d_month_seq-->[0.0, 2400.0, 0.0, 4.0, 2398.0] ESTIMATE\n" +
                 "  |  * expr-->[3.0, 2403.0, 0.0, 8.0, 30.135726072607262] ESTIMATE\n"), replayPair.second);
-        Assertions.assertTrue(replayPair.second.contains("  |----18:EXCHANGE\n" +
+        Assertions.assertTrue(replayPair.second.contains("  |----17:EXCHANGE\n" +
                 "  |       distribution type: SHUFFLE\n" +
                 "  |       partition exprs: [70: cs_bill_customer_sk, INT, true]\n" +
                 "  |       cardinality: 6304\n" +
                 "  |    \n" +
-                "  2:OlapScanNode"), replayPair.second);
+                "  1:OlapScanNode"), replayPair.second);
     }
 
     @Test
@@ -256,14 +264,14 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                 + "  |  equal join conjunct: [1: ss_item_sk, INT, false] = [24: sr_item_sk, INT, true]\n"
                 + "  |  other predicates: [25: sr_ticket_number, INT, true] IS NULL\n"
                 + "  |  output columns: 1, 3, 5, 11, 12, 14\n"
-                + "  |  cardinality: 37372757"), replayPair.second);
+                + "  |  cardinality: 246180159"), replayPair.second);
         Assertions.assertTrue(replayPair.second.contains("15:HASH JOIN\n"
                 + "  |  join op: LEFT OUTER JOIN (BUCKET_SHUFFLE)\n"
                 + "  |  equal join conjunct: [76: ws_order_number, INT, false] = [110: wr_order_number, INT, true]\n"
                 + "  |  equal join conjunct: [75: ws_item_sk, INT, false] = [109: wr_item_sk, INT, true]\n"
                 + "  |  other predicates: [110: wr_order_number, INT, true] IS NULL\n"
                 + "  |  output columns: 75, 77, 80, 93, 94, 96\n"
-                + "  |  cardinality: 7914602"), replayPair.second);
+                + "  |  cardinality: 64702010"), replayPair.second);
     }
 
     @Test
@@ -311,7 +319,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS64() throws Exception {
         Pair<QueryDumpInfo, String> replayPair =
                 getPlanFragment(getDumpInfoFromFile("query_dump/tpcds64"), null, TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("  86:SELECT\n" +
+        Assertions.assertTrue(replayPair.second.contains("  85:SELECT\n" +
                 "  |  predicates: 457: d_year = 1999"), replayPair.second);
     }
 
@@ -1073,7 +1081,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "  |----28:EXCHANGE\n" +
                     "  |    \n" +
                     "  18:Project\n" +
-                    "  |  <slot 621> : 621: mock_189\n" +
+                    "  |  <slot 622> : 622: mock_189\n" +
                     "  |  \n" +
                     "  17:HASH JOIN\n" +
                     "  |  join op: INNER JOIN (PARTITIONED)\n" +
@@ -1093,10 +1101,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "    UNPARTITIONED\n" +
                     "\n" +
                     "  27:Project\n" +
-                    "  |  <slot 603> : array_contains(625: array_agg, dict_encode('asdfasdfasdf', 625))\n" +
+                    "  |  <slot 603> : array_contains(626: array_agg, dict_encode('asdfasdfasdf', 626))\n" +
                     "  |  \n" +
                     "  26:AGGREGATE (merge finalize)\n" +
-                    "  |  output: array_agg(625: array_agg)\n" +
+                    "  |  output: array_agg(626: array_agg)\n" +
                     "  |  group by: \n" +
                     "  |  \n" +
                     "  25:EXCHANGE"), replayPair.second);
@@ -1327,6 +1335,87 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                         TExplainLevel.NORMAL);
         PlanTestBase.assertContains(replayPair.second, "5:OlapScanNode\n" +
                 "     TABLE: tbl_5");
+    }
+
+    @Test
+    public void testUnionPredicateColumnPruning() throws Exception {
+        ExecPlan execPlan = replayViewRewriteDump("union_predicate_column_pruning");
+        PlanTestBase.assertContains(execPlan.getExplainString(TExplainLevel.NORMAL),
+                "MultiCastDataSinks", "TABLE: mv", "UNION");
+        Assertions.assertEquals(1, execPlan.getOutputExprs().size());
+        var scans = execPlan.getScanNodes().stream()
+                .filter(scan -> scan instanceof OlapScanNode olap && olap.getOlapTable().getName().equals("t"))
+                .toList();
+        Assertions.assertEquals(2, scans.size());
+        for (var scan : scans) {
+            PlanTestBase.assertContains(scan.getExplainString(), ": source,", "] = 1");
+        }
+    }
+
+    @Test
+    public void testWindowPredicateColumnPruning() throws Exception {
+        ExecPlan execPlan = replayViewRewriteDump("window_predicate_column_pruning");
+        PlanTestBase.assertContains(execPlan.getExplainString(TExplainLevel.NORMAL),
+                "MultiCastDataSinks", "TABLE: mv_window", "UNION", "ANALYTIC");
+        Assertions.assertEquals(1, execPlan.getOutputExprs().size());
+
+        var scans = execPlan.getScanNodes().stream()
+                .filter(scan -> scan instanceof OlapScanNode olap && olap.getOlapTable().getName().equals("t"))
+                .toList();
+        Assertions.assertTrue(scans.stream().allMatch(scan -> scan.getConjuncts().isEmpty()),
+                "Filtering source at the scan would change ROW_NUMBER over the unpartitioned input");
+        var filters = execPlan.getFragments().stream()
+                .flatMap(fragment -> fragment.collectNodes().stream())
+                .filter(node -> node instanceof SelectNode)
+                .toList();
+        Assertions.assertEquals(1, filters.size());
+        PlanTestBase.assertContains(filters.get(0).getExplainString(), "source", "= 1");
+        OptExpression sourceFilter = viewRewritePlanNodes(execPlan.getPhysicalPlan()).stream()
+                .filter(node -> node.getOp() instanceof PhysicalFilterOperator
+                        && node.getOp().getPredicate().toString().contains("source"))
+                .findFirst().orElseThrow();
+        Assertions.assertTrue(viewRewritePlanNodes(sourceFilter).stream()
+                        .anyMatch(node -> node.getOp() instanceof PhysicalWindowOperator),
+                "The source filter must be evaluated after ROW_NUMBER");
+    }
+
+    @Test
+    public void testLateViewRewriteHivePredicate() throws Exception {
+        ExecPlan plan = replayViewRewriteDump("late_view_hive_predicate");
+        PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL), "TABLE: mv", "UNION");
+        var predicates = plan.getScanNodes().stream()
+                .filter(scan -> scan instanceof HdfsScanNode hive && hive.getTableName().equals("supplier"))
+                .map(scan -> (HdfsScanNode) scan)
+                .flatMap(scan -> scan.getScanNodePredicates().getNonPartitionConjuncts().stream())
+                .map(ExprToSql::toSql).toList();
+        Assertions.assertTrue(predicates.stream()
+                        .anyMatch(predicate -> predicate.contains("s_acctbal") && predicate.contains("> 0")),
+                "The late view predicate must reach the executable Hive scan");
+    }
+
+    private ExecPlan replayViewRewriteDump(String name) throws Exception {
+        QueryDumpInfo dump = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/" + name));
+        // The default 1s MV rewrite budget can run out on a loaded CI host, and the plan then has no MV.
+        // The smaller of the two limits applies, so raise both.
+        dump.getSessionVariable().setOptimizerMaterializedViewTimeLimitMillis(120 * 1000);
+        dump.getSessionVariable().setOptimizerExecuteTimeout(120 * 1000);
+        // The replay replaces the session of the shared context. Restore it, so that settings of the dump such as
+        // forced CTE reuse do not reach other tests.
+        SessionVariable originalSession = connectContext.getSessionVariable();
+        try {
+            // Preserve the dump's aggregate-pushdown setting; getPlanFragment() overrides it.
+            return UtFrameUtils.getNewPlanAndFragmentFromDump(connectContext, dump).second;
+        } finally {
+            connectContext.setSessionVariable(originalSession);
+        }
+    }
+
+    private static List<OptExpression> viewRewritePlanNodes(OptExpression root) {
+        var nodes = new ArrayList<>(List.of(root));
+        for (int i = 0; i < nodes.size(); i++) {
+            nodes.addAll(nodes.get(i).getInputs());
+        }
+        return nodes;
     }
 
     @Test

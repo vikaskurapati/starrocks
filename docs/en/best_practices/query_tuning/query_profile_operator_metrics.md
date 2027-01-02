@@ -84,6 +84,17 @@ Example:
 
 
 
+For Iceberg queries, `ICEBERG.ScanMetrics` in the `Planner` section includes these fields for each scan.
+
+| Field | Description |
+|-------|-------------|
+| `ScannedDataManifests` | Number of data manifests scanned, including cached manifests. |
+| `CachedDataManifests` | Number of data manifests served by the FE manifest entry cache. |
+| `CachedDataFileEntries` | Number of data file metadata entries supplied by those cached manifests before file-level pruning. |
+| `ResultDataFiles` | Number of data files selected for scanning after file-level pruning. |
+
+Repeated scans of the same manifest or file are counted separately.
+
 ### Execution Overview Metrics
 
 High-level execution statistics:
@@ -197,6 +208,11 @@ Key relationships:
 | JoinRuntimeFilterInputRows | Number of input rows for Join Runtime Filter. |
 | JoinRuntimeFilterOutputRows | Number of output rows for Join Runtime Filter. |
 | JoinRuntimeFilterTime | Time spent on Join Runtime Filter. |
+| LowMemoryModeByMemoryUsage | Number of times the Operator entered low-memory mode because the memory usage of the query was close to the spill threshold. This and the other `LowMemoryMode` metrics are shown only when spill is enabled and the mode was entered. |
+| LowMemoryModeByReservation | Number of times the Operator entered low-memory mode because the memory usage exceeded the memory limit minus the memory reserved for spill (see `LowMemoryModeReservedBytes`). |
+| LowMemoryModeByReserveFailure | Number of times the Operator entered low-memory mode because it failed to reserve memory for its next input. |
+| LowMemoryModeByRevocableLimit | Number of times the Operator entered low-memory mode because its revocable memory exceeded `spill_revocable_max_bytes`. |
+| LowMemoryModeReservedBytes | Memory reserved for spill by all queries on the BE or CN when the Operator entered low-memory mode, excluding Operators of the same query that had not processed any data yet. |
 
 ### Scan Operator
 
@@ -246,7 +262,7 @@ It's similar to OLAP_SCAN operator but used for scan external tables like Iceber
 | Table | Table name. | 
 | TabletCount | Number of tablets. | 
 | MorselsCount | Number of morsels, including root clip tasks and generated I/O children for grouped lake scans. |
-| RangeClipTasks | Number of grouped lake root range-clip tasks successfully opened, reported under `DataSource`. Counted once per validated root, including roots that return no rows or only publish physical rowid children. Children, segment reads and reader reopens do not add to this count. |
+| RangeClipTasks | Number of grouped lake root range-clip tasks successfully opened, reported under `DataSource`. Counted once per validated root, including roots that return no rows or only publish physical rowid children. Children, segment reads and reader reopens do not add to this count. Supported from v4.2.1 onwards. |
 | Predicates | Predicate expression. | 
 | PredicatesPartition | Predicate expression applied to partitions. | 
 | SharedScan | Whether the `enable_shared_scan` Session variable is enabled. | 
@@ -265,8 +281,11 @@ It's similar to OLAP_SCAN operator but used for scan external tables like Iceber
 | RuntimeFilterEvalTime | Time spent evaluating join runtime filters against decoded rows inside the Parquet reader. | 
 | RuntimeFilterInputRows | Number of rows fed into the Parquet reader's join runtime filter evaluation. | 
 | RuntimeFilterOutputRows | Number of rows surviving the Parquet reader's join runtime filter evaluation. A large gap from `RuntimeFilterInputRows` means the filter dropped rows before lazy columns were materialized. | 
+| ParquetVariantTypedOnlyRows | Number of rows of VARIANT columns read through the typed-only fast path, which reads only the requested shredded fields and neither the metadata nor the base payload. Rows of a virtual column that is read directly from its shredded field (a promoted typed leaf read) are not counted. |
+| ParquetVariantFastPathFallbackRows | Number of rows of VARIANT columns in batches where the typed-only fast path found a fallback value in a requested shredded field, so the batch was read again together with the metadata and the base payload. Such a batch is counted here only, not in `ParquetVariantBasePayloadRows`. |
+| ParquetVariantBasePayloadRows | Number of rows of VARIANT columns read together with the metadata and the base payload because the fast path did not apply to the query (for example the whole variant is read). |
 | ScanRangesPrunedByPartitionValue | Number of scan ranges skipped before they are read because a predicate or an arrived join runtime filter rejects their identity partition values. |
-| ScanRangesPrunedByFileStats | Number of scan ranges skipped before their data file is opened because the file-level min/max values from the Iceberg manifest show that no row can satisfy a predicate or an arrived runtime filter (join or Top-N). Parquet and ORC files only. |
+| ScanRangesPrunedByFileStats | Number of scan ranges skipped before their data file is opened because the file-level min/max values from the Iceberg manifest show that no row can satisfy a predicate or an arrived runtime filter (join or Top-N). Parquet and ORC files only. Supported from v4.2.1 onwards. |
 | PaimonFSAppIOCount | Number of valid read attempts received by the Paimon file-system adapter. It is the sum of sequential, positional, and asynchronous reads. |
 | PaimonFSAppIOBytes | Bytes returned successfully by reads at the Paimon file-system adapter boundary. |
 | PaimonFSAppIOTime | End-to-end time of reads at the Paimon file-system adapter boundary. |
@@ -316,11 +335,13 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | ShuffleBufferFlushRows | Number of rows sent by these early flushes. |
 | ShuffleBufferReleasedChunks | Number of partial chunks released after an early flush because the memory they still held exceeded half of `exchange_sink_buffer_flush_threshold_bytes`. |
 | PeakSerializedChunkBytes | Size of the largest serialized chunk before compression. |
-| PeakRequestBytes | Size of the largest request sent over the network, after compression if it applies. `BytesSent / RequestSent` gives the average request size. Passthrough data is not counted. |
+| PeakRequestBytes | Size of the largest request sent over the network, after compression if it applies. `BytesSent / RequestSent` gives the average request size. Passthrough data is not counted. Supported from v4.2.1 onwards. |
 | SinkBufferPeakMemoryUsage | Peak memory of the requests waiting to be sent or in flight in the sink buffer. |
 | SinkBufferMemoryLimit | Memory limit of the sink buffer. By default, it is `sink_buffer_mem_limit_per_driver` multiplied by the number of destinations. When it is reached, the sink stops accepting data until requests complete. |
 | SinkBufferPeakInFlightRpcNum | Peak number of RPCs in flight at the same time. |
 | SinkBufferPeakRequestNum | Peak number of requests waiting to be sent or in flight in the sink buffer. |
+| PeakConnectionInFlightRpcNum | Peak number of RPCs, from this or any other query or load, already in flight on the bRPC connection when this exchange sent an RPC. When `brpc_connection_type` is `single` (default), these RPCs share the connection with this one and can delay it. In `pooled` or `short` mode, each RPC uses a connection of its own, so the value shows how loaded the peer is rather than RPCs queued ahead. |
+| PeakConnectionInFlightBytes | Peak size of the RPCs (request and attachment) already in flight on the connection when this exchange sent an RPC. Compare it with `BytesSent / RequestSent` and `PeakRequestBytes` to see whether small requests waited behind much larger ones. RPCs count as in flight until their responses arrive, so this also includes data that has reached the receiver but is held there by back pressure. In `pooled` or `short` mode, it means the same as `PeakConnectionInFlightRpcNum` does. |
 | CompressTime | Compression time. |
 | CompressedInputBytes | Size of the serialized (pre-compression) data that was actually fed to the compressor. Chunks skipped by the adaptive compression strategy are not counted. `CompressedInputBytes / CompressedBytes` gives the compression ratio, and `SerializedBytes - CompressedInputBytes` is the size of data that was not compressed. |
 | CompressedBytes | Size of compressed data. Only chunks that were actually compressed are counted. |
@@ -363,7 +384,10 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | `GetResultsTime` | Time to extract aggregate results. |
 | `HashTableSize` | Size of the Hash Table. |
 | `HashTableMemoryUsage` | Memory size of the Hash Table. |
+| `HashTableHandOffCount` | In `force_preaggregation` mode, the number of times the Hash Table, larger than 128 MB and aggregating poorly, sent its partially aggregated results downstream instead of growing. |
+| `LimitedMemoryBudget` | Memory that the Hash Table of each pre-aggregation Operator may use after the Operator entered low-memory mode. Once the Hash Table exceeds it, its results are sent downstream and it is rebuilt. |
 | `InputRowCount` | Number of input rows. |
+| `AutoGrowChunkCount` | In Auto mode, the number of chunks aggregated to grow the Hash Table because all the groups were expected to fit in it. See the BE configuration item `streaming_agg_auto_grow_max_bytes`. |
 | `PassThroughRowCount` | In Auto mode, the number of data rows processed in streaming mode after low aggregation leads to degradation to streaming mode. |
 | `ResultAggAppendTime` | Time taken to append aggregate result columns. |
 | `ResultGroupByAppendTime` | Time taken to append Group By columns. |
@@ -508,6 +532,8 @@ A token counter of zero with its corresponding usage count of zero means **unrep
 | `LocalExchangePeakBufferChunkSize` | Peak size of chunks in the buffer. |
 | `LocalExchangePeakBufferChunkRowNum` | Peak number of rows per chunk in the buffer. |
 | `LocalExchangePeakBufferChunkBytes` | Peak size of data per chunk in the buffer. |
+| `FileShuffleAssignedKeys` | Number of data files, or segments of them, that the operator assigned to a sink driver. Only for Iceberg V2 UPDATE and MERGE INTO statements that spread a partition over several sink drivers. |
+| `FileShuffleUnassignedRows` | Number of updated or deleted rows that were hashed to a sink driver instead, because too many data files or segments were assigned already. |
 
 ### OlapTableSink Operator
 

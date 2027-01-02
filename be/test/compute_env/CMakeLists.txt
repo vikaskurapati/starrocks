@@ -63,6 +63,7 @@ if (NOT APPLE)
 endif()
 
 if ("${USE_STAROS}" STREQUAL "ON")
+    list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/cache_fill_fault_injector_test.cpp)
     list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/starlet_fast_retry_test.cpp)
     list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/starlet_filesystem_test.cpp)
     list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/staros_worker_test.cpp)
@@ -76,6 +77,7 @@ add_executable(compute_env_test
         compute_env_test_main.cpp
         data_stream_mgr_test.cpp
         fragment_dict_state_test.cpp
+        global_dict/parser_test.cpp
         load/load_stream_mgr_test.cpp
         load/stream_context_mgr_test.cpp
         load/stream_load_context_test.cpp

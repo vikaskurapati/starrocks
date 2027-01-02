@@ -191,6 +191,7 @@ public class FunctionSet {
     public static final String SM3 = "sm3";
     public static final String BLAKE3 = "blake3";
     public static final String FROM_BINARY = "from_binary";
+    public static final String FROM_UTF8 = "from_utf8";
     public static final String TO_BINARY = "to_binary";
     // NOTE: those functions are used to encode the fingerprint of the data, it is used to identify the data in the database.
     // Don't change the implementation of these functions, otherwise it may cause compatibility issues for incrmental mvs.
@@ -241,6 +242,8 @@ public class FunctionSet {
     public static final String ENDS_WITH = "ends_with";
     public static final String FIND_IN_SET = "find_in_set";
     public static final String GROUP_CONCAT = "group_concat";
+    // internal: group_concat's result over a single row, see EliminateAggRule
+    public static final String GROUP_CONCAT_TRUNCATE = "__group_concat_truncate";
     public static final String STRING_AGG = "string_agg";
     public static final String FORMAT_BYTES = "format_bytes";
     public static final String INSTR = "instr";
@@ -257,6 +260,7 @@ public class FunctionSet {
     public static final String REGEXP_EXTRACT = "regexp_extract";
     public static final String REGEXP_REPLACE = "regexp_replace";
     public static final String REGEXP_POSITION = "regexp_position";
+    public static final String REGEXP_INSTR = "regexp_instr";
     public static final String REPEAT = "repeat";
     public static final String REPLACE = "replace";
     public static final String REVERSE = "reverse";
@@ -400,6 +404,10 @@ public class FunctionSet {
     public static final String FUSED_MULTI_DISTINCT_COUNT_SUM = "fused_multi_distinct_count_sum";
     public static final String FUSED_MULTI_DISTINCT_COUNT_AVG = "fused_multi_distinct_count_avg";
     public static final String FUSED_MULTI_DISTINCT_COUNT_SUM_AVG = "fused_multi_distinct_count_sum_avg";
+    // Planner internals for DISTINCT aggregates over windows, built by the optimizer only. The BE implements them
+    // only as window functions, and their registered struct return type is not the one the BE returns.
+    public static final Set<String> FUSED_MULTI_DISTINCT_FUNCTIONS = ImmutableSet.of(FUSED_MULTI_DISTINCT_COUNT,
+            FUSED_MULTI_DISTINCT_COUNT_SUM, FUSED_MULTI_DISTINCT_COUNT_AVG, FUSED_MULTI_DISTINCT_COUNT_SUM_AVG);
     public static final String DICT_MERGE = "dict_merge";
     public static final String WINDOW_FUNNEL = "window_funnel";
     public static final String DISTINCT_PC = "distinct_pc";
@@ -410,6 +418,10 @@ public class FunctionSet {
     public static final String COLUMN_SIZE = "column_size";
     public static final String COLUMN_COMPRESSED_SIZE = "column_compressed_size";
     public static final String MANN_WHITNEY_U_TEST = "mann_whitney_u_test";
+    public static final String OLS_TRAIN = "ols_train";
+    public static final String OLS = "ols";
+    public static final String WLS_TRAIN = "wls_train";
+    public static final String WLS = "wls";
 
     // Bitmap functions:
     public static final String BITMAP_AND = "bitmap_and";
@@ -435,6 +447,10 @@ public class FunctionSet {
     public static final String BITMAP_UNION_COUNT = "bitmap_union_count";
     public static final String BITMAP_UNION_INT = "bitmap_union_int";
     public static final String INTERSECT_COUNT = "intersect_count";
+    public static final String ORTHOGONAL_BITMAP_INTERSECT = "orthogonal_bitmap_intersect";
+    public static final String ORTHOGONAL_BITMAP_DIFFERENCE = "orthogonal_bitmap_difference";
+    public static final String BITMAP_INTERSECT_COUNT_EACH_COLUMN = "bitmap_intersect_count_each_column";
+    public static final String BITMAP_DIFFERENCE_COUNT_EACH_COLUMN = "bitmap_difference_count_each_column";
     public static final String BITMAP_DICT = "bitmap_dict";
     public static final String BITMAP_FROM_BINARY = "bitmap_from_binary";
     public static final String EXCHANGE_BYTES = "exchange_bytes";
@@ -579,6 +595,7 @@ public class FunctionSet {
 
     // Other functions:
     public static final String HLL_HASH = "hll_hash";
+    public static final String HLL_DESERIALIZE = "hll_deserialize";
     public static final String HLL_CARDINALITY = "hll_cardinality";
     public static final String DEFAULT_VALUE = "default_value";
     public static final String REPLACE_VALUE = "replace_value";
@@ -598,6 +615,7 @@ public class FunctionSet {
     public static final String MAP_CONCAT = "map_concat";
 
     public static final String MAP_FROM_ARRAYS = "map_from_arrays";
+    public static final String MAP_FROM_ENTRIES = "map_from_entries";
     public static final String MAP_KEYS = "map_keys";
     public static final String MAP_ENTRIES = "map_entries";
     public static final String ARRAYS_ZIP = "arrays_zip";
@@ -997,6 +1015,7 @@ public class FunctionSet {
                     .add(EXCHANGE_BYTES)
                     .add(EXCHANGE_SPEED)
                     .add(FIRST_VALUE_REWRITE)
+                    .addAll(FUSED_MULTI_DISTINCT_FUNCTIONS)
                     .add(HISTOGRAM)
                     .add(HISTOGRAM_HLL_NDV)
                     .add(DICT_MERGE)
@@ -1011,6 +1030,10 @@ public class FunctionSet {
                     .add(WINDOW_FUNNEL)
                     .add(APPROX_TOP_K)
                     .add(INTERSECT_COUNT)
+                    .add(ORTHOGONAL_BITMAP_INTERSECT)
+                    .add(ORTHOGONAL_BITMAP_DIFFERENCE)
+                    .add(BITMAP_INTERSECT_COUNT_EACH_COLUMN)
+                    .add(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN)
                     .add(LC_PERCENTILE_DISC)
                     .add(MAP_AGG)
                     .add(SUM_MAP)
@@ -1129,7 +1152,8 @@ public class FunctionSet {
             functionSet.addBuiltin(ScalarFunction.createBuiltinOperator(
                     ArithmeticExpr.Operator.INT_DIVIDE.getName(), Lists.newArrayList(t, t), t));
         }
-        for (Type t : Arrays.asList(DecimalType.DECIMAL32, DecimalType.DECIMAL64, DecimalType.DECIMAL128)) {
+        for (Type t : Arrays.asList(DecimalType.DECIMAL32, DecimalType.DECIMAL64, DecimalType.DECIMAL128,
+                DecimalType.DECIMAL256)) {
             functionSet.addBuiltin(ScalarFunction.createBuiltinOperator(
                     ArithmeticExpr.Operator.INT_DIVIDE.getName(), Lists.newArrayList(t, t), IntegerType.BIGINT));
         }
@@ -1521,6 +1545,18 @@ public class FunctionSet {
             addBuiltin(AggregateFunction.createBuiltin(INTERSECT_COUNT,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), IntegerType.BIGINT, VarcharType.VARCHAR, true,
                     true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_INTERSECT,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_DIFFERENCE,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(BITMAP_INTERSECT_COUNT_EACH_COLUMN,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
+                    true, false, true));
+            addBuiltin(AggregateFunction.createBuiltin(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN,
+                    Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
+                    true, false, true));
         }
 
         // MULTI_DISTINCT_COUNT
@@ -1759,6 +1795,9 @@ public class FunctionSet {
 
         // causal inference functions.
         registerBuiltinHypothesisTestingFunctions();
+
+        // regression
+        registerBuiltinRegressionFunctions();
     }
 
     private void registerBuiltinHypothesisTestingFunctions() {
@@ -1773,6 +1812,29 @@ public class FunctionSet {
                 Lists.newArrayList(FloatType.DOUBLE, BooleanType.BOOLEAN), JsonType.JSON,
                 VarbinaryType.VARBINARY, false, false, false));
     }
+
+    private void registerBuiltinRegressionFunctions() {
+        // ordinary least squares: ols(y, X, use_bias[, arg_names[, XTX_inv, XTX]])
+        addBuiltin(AggregateFunction.createBuiltin(OLS_TRAIN,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN), JsonType.JSON, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(OLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(OLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(OLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR, JsonType.JSON, JsonType.JSON), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+
+        // weighted least squares: wls(y, X, weight, use_bias[, arg_names[, XTX_inv, XTX]])
+        addBuiltin(AggregateFunction.createBuiltin(WLS_TRAIN,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN), JsonType.JSON, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(WLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(WLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+        addBuiltin(AggregateFunction.createBuiltin(WLS,
+                Lists.newArrayList(FloatType.DOUBLE, ArrayType.ARRAY_DOUBLE, FloatType.DOUBLE, BooleanType.BOOLEAN, VarcharType.VARCHAR, JsonType.JSON, JsonType.JSON), VarcharType.VARCHAR, VarbinaryType.VARBINARY, false, false, false));
+    }
+
 
     private void registerBuiltinSumAggFunction(String name) {
         for (ScalarType type : FloatType.FLOAT_TYPES) {
@@ -1890,9 +1952,6 @@ public class FunctionSet {
                     Lists.newArrayList(type), arrayType, arrayType,
                     false, true, false));
         }
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG_DISTINCT,
-                Lists.newArrayList(DateType.TIME), ArrayType.ARRAY_DATETIME, ArrayType.ARRAY_DATETIME,
-                false, true, false));
     }
 
     private void registerBuiltinMapAggFunction() {
@@ -1912,9 +1971,6 @@ public class FunctionSet {
                     Lists.newArrayList(keyType, AnyElementType.ANY_ELEMENT), AnyMapType.ANY_MAP, null,
                     false, false, false));
         }
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.MAP_AGG,
-                Lists.newArrayList(DateType.TIME, AnyElementType.ANY_ELEMENT), AnyMapType.ANY_MAP, null,
-                false, false, false));
     }
 
     private void registerBuiltinSumMapFunction() {
@@ -2081,7 +2137,11 @@ public class FunctionSet {
                     Lists.newArrayList(type, FloatType.DOUBLE), type, VarbinaryType.VARBINARY,
                     false, false, false));
         }
+        // The BE has no string implementation of percentile_disc_lc.
         for (Type type : SORTABLE_TYPES) {
+            if (type.isStringType()) {
+                continue;
+            }
             addBuiltin(AggregateFunction.createBuiltin(FunctionSet.LC_PERCENTILE_DISC,
                     Lists.newArrayList(type, FloatType.DOUBLE), type, VarbinaryType.VARBINARY,
                     false, false, false));

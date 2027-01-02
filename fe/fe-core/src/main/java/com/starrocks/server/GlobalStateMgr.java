@@ -46,6 +46,7 @@ import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.alter.SystemHandler;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.authentication.AuthenticationMgr;
+import com.starrocks.authentication.InitialRootPassword;
 import com.starrocks.authentication.JwkMgr;
 import com.starrocks.authorization.AccessControlProvider;
 import com.starrocks.authorization.AuthorizationMgr;
@@ -68,12 +69,12 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.GlobalFunctionMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MetaReplayState;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.PartitionAccessTimePersister;
 import com.starrocks.catalog.RefreshDictionaryCacheTaskDaemon;
 import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.catalog.ResourceMgr;
-import com.starrocks.catalog.SyncMaterializedViewRecoveryException;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TabletInvertedIndex;
@@ -105,7 +106,6 @@ import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.SmallFileMgr;
-import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.Util;
 import com.starrocks.common.util.concurrent.QueryableReentrantLock;
 import com.starrocks.common.util.concurrent.lock.LockManager;
@@ -239,6 +239,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.HeartbeatMgr;
 import com.starrocks.system.HistoricalNodeMgr;
+import com.starrocks.system.NodeAddressRefresher;
 import com.starrocks.system.PortConnectivityChecker;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.LeaderTaskExecutor;
@@ -391,6 +392,11 @@ public class GlobalStateMgr {
     // volatile: written by the replayer thread, read by the meta freshness checker thread
     private volatile long synchronizedTimeMs;
 
+    // The journals that a node which starts as a non-leader has to replay before it opens its service ports, see
+    // hasCaughtUp(). -1 until they are known.
+    private long catchUpJournalId = -1;
+    private long catchUpStarMgrJournalId = -1;
+
     private final CatalogIdGenerator idGenerator = new CatalogIdGenerator(NEXT_ID_INIT_VALUE);
 
     private EditLog editLog;
@@ -430,6 +436,7 @@ public class GlobalStateMgr {
     private AuthorizationMgr authorizationMgr;
 
     private DomainResolver domainResolver;
+    private final NodeAddressRefresher nodeAddressRefresher = new NodeAddressRefresher();
 
     private final TabletSchedulerStat stat;
 
@@ -1353,10 +1360,15 @@ public class GlobalStateMgr {
 
     // wait until FE is ready.
     public void waitForReady() throws InterruptedException {
+        if (!Config.enable_wait_for_leader_journal_on_startup) {
+            LOG.warn("enable_wait_for_leader_journal_on_startup is false. Unless this FE is the leader, its answers can miss " +
+                    "data until it has replayed what the leader had committed when it joined");
+        }
         long lastLoggingTimeMs = System.currentTimeMillis();
         long lastInfoLogTimeMs = System.currentTimeMillis();
         while (true) {
-            if (isReady()) {
+            boolean ready = isReady();
+            if (ready && hasCaughtUp()) {
                 LOG.info("globalStateMgr is ready. FE type: {}", feType);
                 feStartTime = System.currentTimeMillis();
                 break;
@@ -1367,11 +1379,18 @@ public class GlobalStateMgr {
             long currentTimeMs = System.currentTimeMillis();
             if (currentTimeMs - lastInfoLogTimeMs > 2000L) {
                 lastInfoLogTimeMs = currentTimeMs;
-                LOG.info("wait globalStateMgr to be ready. FE type: {}. is ready: {}", feType, isReady.get());
+                LOG.info("wait globalStateMgr to be ready. FE type: {}. is ready: {}{}", feType, isReady.get(),
+                        describeCatchUp());
             }
 
             if (System.currentTimeMillis() - lastLoggingTimeMs > 60000L) {
                 lastLoggingTimeMs = System.currentTimeMillis();
+                // Only hasCaughtUp() holds up an FE that is ready. In every other case the switch does not help.
+                String catchUpReason = !ready ? "" :
+                        "7. This FE has not replayed what the leader had committed when it joined, see the INFO log. " +
+                        "If it makes no progress although the leader is running, set " +
+                        "enable_wait_for_leader_journal_on_startup = false in fe.conf and restart it. " +
+                        "Its answers can then miss data until it has caught up.";
                 LOG.warn("It took too much time for FE to transfer to a stable state(LEADER/FOLLOWER), " +
                         "it maybe caused by one of the following reasons: " +
                         "1. There are too many BDB logs to replay, because of previous failure of checkpoint" +
@@ -1383,9 +1402,62 @@ public class GlobalStateMgr {
                         "4. The time deviation between FE nodes is greater than 5s, " +
                         "please use ntp or other tools to keep clock synchronized. " +
                         "5. The configuration of edit_log_port has changed, please reset to the original value. " +
-                        "6. The replayer thread may get stuck, please use jstack to find the details.");
+                        "6. The replayer thread may get stuck, please use jstack to find the details. " +
+                        catchUpReason);
             }
         }
+    }
+
+    /**
+     * Whether a node that has just started may open its service ports. Being ready is not enough: an image is normally
+     * well within meta_delay_toleration_second, so a non-leader is ready as soon as its replay begins, and everything
+     * committed since the image would be missing from its answers. It first has to replay what the leader has committed so
+     * far, see {@link Journal#hasReceivedLeaderJournals()}.
+     */
+    @VisibleForTesting
+    boolean hasCaughtUp() {
+        if (!mustCatchUp()) {
+            return true;
+        }
+        if (catchUpJournalId < 0) {
+            if (!journal.hasReceivedLeaderJournals()) {
+                return false;
+            }
+            // The ids are read only once: the leader goes on writing, and what it writes from now on must not hold up the
+            // start. StarMgr has a journal of its own, which another thread replays. It is in the same BDB JE environment,
+            // so hasReceivedLeaderJournals() covers its commits as well.
+            try {
+                if (RunMode.isSharedDataMode()) {
+                    catchUpStarMgrJournalId = StarMgrServer.getCurrentState().getLastCommittedJournalId();
+                }
+                catchUpJournalId = journal.getLastCommittedJournalId();
+            } catch (JournalException e) {
+                LOG.warn("cannot tell how far this node has to replay its journals before it serves, will retry", e);
+                return false;
+            }
+        }
+        return replayedJournalId.get() >= catchUpJournalId
+                && (!RunMode.isSharedDataMode() || StarMgrServer.getCurrentState().getReplayId() >= catchUpStarMgrJournalId);
+    }
+
+    private boolean mustCatchUp() {
+        // The leader, also one that was elected while it was catching up, has replayed every journal by now.
+        return Config.enable_wait_for_leader_journal_on_startup && feType != FrontendNodeType.LEADER;
+    }
+
+    @VisibleForTesting
+    String describeCatchUp() {
+        if (!mustCatchUp()) {
+            return "";
+        }
+        boolean sharedData = RunMode.isSharedDataMode();
+        String target = "what the leader had already committed";
+        if (catchUpJournalId >= 0) {
+            target = "up to journal " + catchUpJournalId
+                    + (sharedData ? " and StarMgr journal " + catchUpStarMgrJournalId : "");
+        }
+        return ". before it serves, it has to replay " + target + ". replayed so far: journal " + replayedJournalId.get()
+                + (sharedData ? " and StarMgr journal " + StarMgrServer.getCurrentState().getReplayId() : "");
     }
 
     public boolean isReady() {
@@ -1481,6 +1553,9 @@ public class GlobalStateMgr {
 
         runLeaderBootstrapActions();
 
+        // Before isReady is set, because the client ports open after that.
+        new InitialRootPassword(authenticationMgr).initialize();
+
         // MUST set leader ip before starting checkpoint thread.
         // because checkpoint thread need this info to select non-leader FE to push image
         nodeMgr.setLeaderInfo();
@@ -1491,7 +1566,12 @@ public class GlobalStateMgr {
         startAllNodeTypeDaemonThreads();
         insertOverwriteJobMgr.cancelRunningJobs();
 
-        MetricRepo.init();
+        if (!MetricRepo.hasInit) {
+            MetricRepo.init();
+        }
+        // Rebuild backend/CN tablet metrics from the latest replayed metadata
+        // (e.g. when MetricRepo.init() already ran as a follower or concurrently).
+        MetricRepo.generateBackendsTabletMetrics();
 
         isReady.set(true);
 
@@ -1694,7 +1774,8 @@ public class GlobalStateMgr {
     }
 
     // start all daemon threads only running on Master
-    private void startLeaderOnlyDaemonThreads() {
+    @VisibleForTesting
+    void startLeaderOnlyDaemonThreads() {
         if (RunMode.isSharedDataMode()) {
             // register service to starMgr
             if (!getStarOSAgent().registerAndBootstrapService()) {
@@ -1957,7 +2038,8 @@ public class GlobalStateMgr {
     }
 
     // start threads that should run on all FE
-    private void startAllNodeTypeDaemonThreads() {
+    @VisibleForTesting
+    void startAllNodeTypeDaemonThreads() {
         if (!checkpointWorkerStarted) {
             checkpointWorker = new GlobalStateCheckpointWorker(journal);
             // set "checkpointThreadId" before the checkpoint thread start, because the thread
@@ -1986,6 +2068,8 @@ public class GlobalStateMgr {
 
         // domain resolver
         domainResolver.start();
+        // keeps the IPs of all nodes resolved, so request paths never wait on DNS
+        nodeAddressRefresher.start();
         if (RunMode.isSharedDataMode()) {
             compactionMgr.start();
             StarMgrServer.getCurrentState().startCheckpointWorker();
@@ -2274,14 +2358,14 @@ public class GlobalStateMgr {
     void postLoadImageWithRecoveryPolicy() {
         try {
             postLoadImage();
-        } catch (SyncMaterializedViewRecoveryException e) {
-            throw e;
         } catch (Exception t) {
             LOG.warn("there is an exception during processing after load image. exception:", t);
         }
     }
 
     private void postLoadImage() {
+        // Legacy image migration; see removeStaleTableBindings for when this hook can be removed.
+        storageVolumeMgr.removeStaleTableBindings(localMetastore, recycleBin.getAllTableIds());
         onReloadTables();
         processMvRelatedMeta();
     }
@@ -2290,7 +2374,6 @@ public class GlobalStateMgr {
      * Call Table::onReload after load all tables, some properties like FK may depend on other databases/catalogs
      */
     private void onReloadTables() {
-        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
         for (Database db : localMetastore.getIdToDb().values()) {
             for (Table table : db.getTables()) {
                 try {
@@ -2302,14 +2385,14 @@ public class GlobalStateMgr {
                     table.onReload();
 
                     if (table.isTemporaryTable()) {
-                        temporaryTableMgr.addTemporaryTable(UUIDUtil.genUUID(), db.getId(), table.getName(),
-                                table.getId());
+                        // Under the session that created it, which can still be alive on another FE: once this FE
+                        // is the leader, the statements that session forwards here must find the table, and the
+                        // cleaner must leave it until the session is gone.
+                        temporaryTableMgr.addLoadedTemporaryTable(((OlapTable) table).getSessionId(), db.getId(),
+                                table.getName(), table.getId());
                     }
                 } catch (Throwable e) {
                     LOG.error("reload table failed: {}", table, e);
-                    if (e instanceof SyncMaterializedViewRecoveryException recoveryException) {
-                        throw recoveryException;
-                    }
                 }
             }
         }
@@ -3474,8 +3557,13 @@ public class GlobalStateMgr {
             return;
         }
         Map<String, Future<TStatus>> resultMap = Maps.newHashMapWithExpectedSize(allFrontends.size() - 1);
+        String selfHost = GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first;
         for (Frontend fe : allFrontends) {
-            if (fe.getHost().equals(GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first)) {
+            if (fe.getHost().equals(selfHost)) {
+                continue;
+            }
+            if (!fe.isAlive()) {
+                LOG.info("Skipping refresh of external table {} on unavailable FE {}", tableName, fe.getHost());
                 continue;
             }
 
@@ -3684,6 +3772,10 @@ public class GlobalStateMgr {
         String catalogName = tableName.getCatalog();
         String dbName = tableName.getDb();
         String tblName = tableName.getTbl();
+        // Before resolving: a table deleted from the data source cannot be resolved, but must leave the caches.
+        if (CatalogMgr.isExternalCatalog(catalogName) && metadataMgr.refreshTableByName(catalogName, dbName, tblName)) {
+            return;
+        }
         Database db = metadataMgr.getDb(context, catalogName, tableName.getDb());
         if (db == null) {
             throw new StarRocksConnectorException("db: " + tableName.getDb() + " not exists");

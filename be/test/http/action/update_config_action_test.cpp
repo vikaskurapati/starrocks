@@ -16,9 +16,12 @@
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "agent/agent_server.h"
 #include "base/container/lru_cache.h"
@@ -32,6 +35,7 @@
 #include "common/config_agent_fwd.h"
 #include "common/config_cache_fwd.h"
 #include "common/config_exec_env_fwd.h"
+#include "common/config_ingest_fwd.h"
 #include "common/config_lake_fwd.h"
 #include "common/config_network_fwd.h"
 #include "common/config_primary_key_fwd.h"
@@ -57,9 +61,11 @@
 #include "runtime/runtime_env.h"
 #include "service/service_be/config_update_hooks.h"
 #include "storage/index/vector/vector_index_cache.h"
+#include "storage/lake/lake_persistent_index_parallel_compact_mgr.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
+#include "storage/persistent_index_compaction_manager.h"
 #include "storage/persistent_index_load_executor.h"
 #include "storage/storage_cleanup_executor.h"
 #include "storage/storage_engine.h"
@@ -317,9 +323,112 @@ TEST_F(ConfigUpdateHooksTest, test_update_arrow_io_thread_pool_size) {
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_transaction_publish_version_worker_count) {
-    auto st = ConfigUpdateRegistry::instance()->update_config("transaction_publish_version_worker_count", "8");
-    CHECK_OK(st);
-    ASSERT_EQ(8, _runtime_env->put_aggregate_metadata_thread_pool()->max_threads());
+    auto* publish_pool = ExecEnv::GetInstance()->agent_server()->get_thread_pool(TTaskType::PUBLISH_VERSION);
+    ASSERT_NE(nullptr, publish_pool);
+    auto* put_metadata_pool = _runtime_env->put_aggregate_metadata_thread_pool();
+    ASSERT_NE(nullptr, put_metadata_pool);
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    const int32_t orig_config = config::transaction_publish_version_worker_count;
+    const int orig_publish_threads = publish_pool->max_threads();
+    const int orig_put_metadata_threads = put_metadata_pool->max_threads();
+    DeferOp restore([&]() {
+        CHECK_OK(registry->update_config("transaction_publish_version_worker_count", std::to_string(orig_config)));
+        CHECK_OK(publish_pool->update_max_threads(orig_publish_threads));
+        CHECK_OK(put_metadata_pool->update_max_threads(orig_put_metadata_threads));
+    });
+
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "8"));
+    EXPECT_EQ(8, publish_pool->max_threads());
+    EXPECT_EQ(8, put_metadata_pool->max_threads());
+
+    // 0 goes back to the number of cores, as at startup.
+    const int cores = CpuInfo::num_cores();
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "0"));
+    EXPECT_EQ(cores, publish_pool->max_threads());
+    EXPECT_EQ(cores, put_metadata_pool->max_threads());
+
+    // -N is N times the cores for publish_version, and the number of cores for put_aggregate_metadata.
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "-2"));
+    EXPECT_EQ(2 * cores, publish_pool->max_threads());
+    EXPECT_EQ(cores, put_metadata_pool->max_threads());
+}
+
+TEST_F(ConfigUpdateHooksTest, test_update_pindex_major_compaction_num_threads) {
+    auto* mgr = StorageEngine::instance()->update_manager()->get_pindex_compaction_mgr();
+    ASSERT_NE(nullptr, mgr);
+    auto* pool = mgr->_worker_thread_pool.get();
+    ASSERT_NE(nullptr, pool);
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    const int32_t orig_config = config::pindex_major_compaction_num_threads;
+    const int orig_threads = pool->max_threads();
+    DeferOp restore([&]() {
+        CHECK_OK(registry->update_config("pindex_major_compaction_num_threads", std::to_string(orig_config)));
+        CHECK_OK(pool->update_max_threads(orig_threads));
+    });
+
+    const int default_threads = static_cast<int>(StorageEngine::instance()->get_store_num()) * 2;
+    ASSERT_GE(default_threads, 2);
+    // 0 and negative values go back to twice the number of stores, as at startup.
+    for (const std::string value : {"0", "-1"}) {
+        SCOPED_TRACE(value);
+        ASSERT_OK(registry->update_config("pindex_major_compaction_num_threads", "7"));
+        EXPECT_EQ(7, pool->max_threads());
+        ASSERT_OK(registry->update_config("pindex_major_compaction_num_threads", value));
+        EXPECT_EQ(default_threads, pool->max_threads());
+    }
+}
+
+TEST_F(ConfigUpdateHooksTest, test_update_load_channel_rpc_thread_pool_num) {
+    auto* pool = _load_channel_mgr->async_rpc_pool();
+    ASSERT_NE(nullptr, pool);
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    const int32_t orig_config = config::load_channel_rpc_thread_pool_num;
+    DeferOp restore([&]() {
+        CHECK_OK(registry->update_config("load_channel_rpc_thread_pool_num", std::to_string(orig_config)));
+    });
+
+    // Each value gives the limits a pool started with it has, whatever the limits were before.
+    const int cores = CpuInfo::num_cores();
+    const std::vector<std::pair<int, int>> value_and_max_threads = {{8, 8}, {-1, cores}, {8, 8}, {0, cores}, {3, 3},
+                                                                    {1, 1}, {16, 16},    {2, 2}, {-1, cores}};
+    for (const auto& [value, max_threads] : value_and_max_threads) {
+        SCOPED_TRACE(value);
+        EXPECT_OK(registry->update_config("load_channel_rpc_thread_pool_num", std::to_string(value)));
+        EXPECT_EQ(value, config::load_channel_rpc_thread_pool_num);
+        EXPECT_EQ(max_threads, pool->max_threads());
+        EXPECT_EQ(std::min(5, max_threads), pool->_min_threads.load());
+    }
+}
+
+TEST_F(ConfigUpdateHooksTest, test_update_transaction_publish_version_worker_count_without_put_metadata_pool) {
+    auto* publish_pool = ExecEnv::GetInstance()->agent_server()->get_thread_pool(TTaskType::PUBLISH_VERSION);
+    ASSERT_NE(nullptr, publish_pool);
+    // ~RuntimeEnv() clears the flag that all instances share. Set it back after `runtime_env` is destroyed, or no thread
+    // of this process has a memory tracker any more and the tests that run later fail.
+    DeferOp restore_is_init([is_init = RuntimeEnv::_is_init]() { RuntimeEnv::_is_init = is_init; });
+    // An uninitialized RuntimeEnv has no put_aggregate_metadata pool, like a build without shared-data support.
+    RuntimeEnv runtime_env;
+    ASSERT_EQ(nullptr, runtime_env.put_aggregate_metadata_thread_pool());
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    registry->TEST_reset();
+    register_config_update_hooks(ExecEnv::GetInstance(), runtime_env, _load_channel_mgr.get(), nullptr);
+    registry->set_ready();
+
+    const int32_t orig_config = config::transaction_publish_version_worker_count;
+    const int orig_publish_threads = publish_pool->max_threads();
+    DeferOp restore([&]() {
+        CHECK_OK(registry->update_config("transaction_publish_version_worker_count", std::to_string(orig_config)));
+        CHECK_OK(publish_pool->update_max_threads(orig_publish_threads));
+        // The hooks point to runtime_env.
+        registry->TEST_reset();
+    });
+
+    ASSERT_OK(registry->update_config("transaction_publish_version_worker_count", "8"));
+    EXPECT_EQ(8, publish_pool->max_threads());
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_brpc_max_connection_pool_size) {
@@ -473,6 +582,56 @@ TEST_F(ConfigUpdateHooksTest, test_invalid_pk_index_execution_threads_preserve_p
                         .is_invalid_argument());
     EXPECT_EQ(7, thread_pool->max_threads());
     EXPECT_EQ(7, config::pk_index_parallel_execution_threadpool_max_threads);
+}
+
+TEST_F(ConfigUpdateHooksTest, test_reset_pk_index_memtable_flush_threads_to_auto) {
+    auto* thread_pool = _runtime_env->pk_index_memtable_flush_thread_pool();
+    ASSERT_NE(nullptr, thread_pool);
+    SCOPED_UPDATE(int32_t, config::pk_index_memtable_flush_threadpool_max_threads,
+                  config::pk_index_memtable_flush_threadpool_max_threads);
+    const int saved_max_threads = thread_pool->max_threads();
+    DeferOp restore_pool([&]() { CHECK_OK(thread_pool->update_max_threads(saved_max_threads)); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    for (int cores : {8, 1}) {
+        SCOPED_TRACE(cores);
+        SCOPED_UPDATE(int, CpuInfo::num_cores_, cores);
+        for (int automatic_value : {0, -1}) {
+            SCOPED_TRACE(automatic_value);
+            ASSERT_OK(registry->update_config("pk_index_memtable_flush_threadpool_max_threads", "7"));
+            EXPECT_EQ(7, thread_pool->max_threads());
+            ASSERT_OK(registry->update_config("pk_index_memtable_flush_threadpool_max_threads",
+                                              std::to_string(automatic_value)));
+            EXPECT_EQ(std::max(1, cores / 2), thread_pool->max_threads());
+            EXPECT_EQ(automatic_value, config::pk_index_memtable_flush_threadpool_max_threads);
+        }
+    }
+}
+
+TEST_F(ConfigUpdateHooksTest, test_reset_pk_index_parallel_compaction_threads_to_auto) {
+    auto* mgr = StorageEnv::GetInstance()->parallel_compact_mgr();
+    ASSERT_NE(nullptr, mgr);
+    auto* thread_pool = mgr->thread_pool();
+    ASSERT_NE(nullptr, thread_pool);
+    SCOPED_UPDATE(int32_t, config::pk_index_parallel_compaction_threadpool_max_threads,
+                  config::pk_index_parallel_compaction_threadpool_max_threads);
+    const int saved_max_threads = thread_pool->max_threads();
+    DeferOp restore_pool([&]() { CHECK_OK(thread_pool->update_max_threads(saved_max_threads)); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    for (int cores : {8, 1}) {
+        SCOPED_TRACE(cores);
+        SCOPED_UPDATE(int, CpuInfo::num_cores_, cores);
+        for (int automatic_value : {0, -1}) {
+            SCOPED_TRACE(automatic_value);
+            ASSERT_OK(registry->update_config("pk_index_parallel_compaction_threadpool_max_threads", "7"));
+            EXPECT_EQ(7, thread_pool->max_threads());
+            ASSERT_OK(registry->update_config("pk_index_parallel_compaction_threadpool_max_threads",
+                                              std::to_string(automatic_value)));
+            EXPECT_EQ(std::max(1, cores / 2), thread_pool->max_threads());
+            EXPECT_EQ(automatic_value, config::pk_index_parallel_compaction_threadpool_max_threads);
+        }
+    }
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_lake_metadata_fetch_thread_count) {
@@ -687,6 +846,81 @@ TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_rejects_conflicting_updates) {
     EXPECT_OK(registry->update_config("starlet_fs_read_prefetch_enable", "true"));
     EXPECT_TRUE(config::starlet_fs_read_prefetch_enable);
     EXPECT_TRUE(FLAGS_fs_enable_buffer_prefetch);
+}
+
+// The remote_read_* configs that size and weigh the remote I/O scheduler are checked as at startup: an invalid value is
+// refused and rolled back. Without a running scheduler a valid value is only kept, for the next start.
+TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_configs_refuse_invalid_values) {
+    struct Case {
+        const char* name;
+        const char* invalid;
+        const char* valid;
+    };
+    const std::vector<Case> cases = {
+            {"remote_read_io_threads", "-1", "8"},
+            {"remote_read_adaptive_limit", "maybe", "false"},
+            {"remote_read_adaptive_min_inflight", "0", "24"},
+            {"remote_read_weight_decay_ios", "-5", "64"},
+            {"remote_read_weight_decay_min", "2", "0.5"},
+            {"remote_read_query_weight", "0", "3"},
+            {"remote_read_load_weight", "0", "2"},
+            {"remote_read_compaction_weight", "0", "4"},
+            {"remote_read_background_weight", "0", "2"},
+            {"remote_read_prefetch_weight", "0", "6"},
+            {"remote_read_max_queued", "0", "1024"},
+    };
+    auto value_of = [](const std::string& name) {
+        for (const auto& info : config::list_configs()) {
+            if (info.name == name) return info.value;
+        }
+        return std::string();
+    };
+    std::vector<std::string> saved;
+    for (const auto& c : cases) saved.push_back(value_of(c.name));
+    // Restored through set_config, so that a later rollback finds the values recorded here.
+    DeferOp restore([&] {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            EXPECT_OK(config::set_config(cases[i].name, saved[i]));
+        }
+    });
+    // Configured for the scheduler, which validates these configs, but not running it.
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    ASSERT_FALSE(remote_io_scheduler_enabled());
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const std::string before = value_of(c.name);
+        EXPECT_FALSE(registry->update_config(c.name, c.invalid).ok());
+        EXPECT_EQ(before, value_of(c.name));
+        EXPECT_OK(registry->update_config(c.name, c.valid));
+        EXPECT_EQ(c.valid, value_of(c.name));
+    }
+}
+
+// With remote_read_io_threads = 0 a running scheduler is sized as the lake scan threads, so an update of
+// pipeline_connector_scan_thread_num_per_cpu goes through the scheduler's update first. A value that leaves no scan
+// thread is refused, and so is one the scheduler update refuses (a unit test has no process-wide scheduler); either is
+// rolled back before the scan threads change.
+TEST_F(ConfigUpdateHooksTest, scan_threads_update_goes_through_the_remote_io_scheduler) {
+    const double saved = config::pipeline_connector_scan_thread_num_per_cpu;
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 0);
+    g_remote_io_scheduler_enabled.store(true);
+    DeferOp restore([] { g_remote_io_scheduler_enabled.store(false); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    auto st = registry->update_config("pipeline_connector_scan_thread_num_per_cpu", "0");
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
+    EXPECT_EQ(saved, config::pipeline_connector_scan_thread_num_per_cpu);
+
+    st = registry->update_config("pipeline_connector_scan_thread_num_per_cpu", std::to_string(saved + 1));
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
+    EXPECT_EQ(saved, config::pipeline_connector_scan_thread_num_per_cpu);
 }
 
 TEST_F(ConfigUpdateHooksTest, update_remote_read_skip_contended_cache_writes) {

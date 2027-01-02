@@ -52,6 +52,14 @@ import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CloudConfigurationFactory;
 import com.starrocks.credential.CloudType;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.CloudConfigurationPB;
+import com.starrocks.persist.proto.FunctionCorePB;
+import com.starrocks.persist.proto.FunctionPB;
+import com.starrocks.persist.proto.HdfsURIPB;
+import com.starrocks.persist.proto.StringListPB;
 import com.starrocks.sql.ast.CreateFunctionStmt;
 import com.starrocks.sql.ast.HdfsURI;
 import com.starrocks.sql.ast.expression.Expr;
@@ -63,6 +71,7 @@ import com.starrocks.thrift.TTypeDesc;
 import com.starrocks.type.AggStateDesc;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeProtoConverter;
 import com.starrocks.type.TypeSerializer;
 import org.apache.commons.lang.ArrayUtils;
 import org.apache.logging.log4j.LogManager;
@@ -192,6 +201,12 @@ public class Function implements Writable, GsonPostProcessable {
     @SerializedName(value = "inputType")
     private String inputType;
 
+    // A UDF created with "strict" = "true" (RETURNS NULL ON NULL INPUT in the SQL standard): a NULL argument makes the
+    // result NULL. The BE does not call the function for such a row, and the optimizer folds a call with a NULL
+    // constant argument to NULL.
+    @SerializedName(value = "strict")
+    private boolean strict = false;
+
     // Only used for serialization
     protected Function() {
     }
@@ -271,10 +286,194 @@ public class Function implements Writable, GsonPostProcessable {
         isMetaFunction = other.isMetaFunction;
         aggStateDesc = other.aggStateDesc;
         inputType = other.inputType;
+        strict = other.strict;
         legacyCloudConfiguration = other.legacyCloudConfiguration;
         cloudConfigurationProperties = other.cloudConfigurationProperties == null ? null
                 : new HashMap<>(other.cloudConfigurationProperties);
         cloudConfiguration = other.cloudConfiguration;
+    }
+
+    /**
+     * Image v3 form: the base-class fields go into the core message, the concrete class fills its variant.
+     */
+    public FunctionPB toProto() {
+        FunctionPB.Builder builder = FunctionPB.newBuilder().setCore(toCoreProto());
+        fillProtoVariant(builder);
+        return builder.build();
+    }
+
+    /** Sets the kind and the variant message of the concrete class. Only the persistable subclasses override it. */
+    protected void fillProtoVariant(FunctionPB.Builder builder) {
+        throw new IllegalStateException("function class " + getClass().getName() + " cannot be persisted");
+    }
+
+    public static Function fromProto(FunctionPB pb) {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        Function function;
+        switch (pb.getKind()) {
+            case SCALAR: {
+                ScalarFunction scalarFunction = new ScalarFunction();
+                if (pb.hasScalar()) {
+                    scalarFunction.fillFromVariantProto(pb.getScalar());
+                } else {
+                    LOG.warn("Missing scalar function payload in image");
+                }
+                function = scalarFunction;
+                break;
+            }
+            case AGGREGATE: {
+                AggregateFunction aggregateFunction = new AggregateFunction();
+                if (pb.hasAggregate()) {
+                    aggregateFunction.fillFromVariantProto(pb.getAggregate());
+                } else {
+                    LOG.warn("Missing aggregate function payload in image");
+                }
+                function = aggregateFunction;
+                break;
+            }
+            case TABLE: {
+                TableFunction tableFunction = new TableFunction();
+                if (pb.hasTable()) {
+                    tableFunction.fillFromVariantProto(pb.getTable());
+                } else {
+                    LOG.warn("Missing table function payload in image");
+                }
+                function = tableFunction;
+                break;
+            }
+            case SQL:
+                if (pb.hasSql()) {
+                    function = SqlFunction.fromVariantProto(pb.getSql());
+                } else {
+                    LOG.warn("Missing SQL function payload in image");
+                    function = new SqlFunction(null, null, null, null, null);
+                }
+                break;
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+        if (pb.hasCore()) {
+            function.fillFromCoreProto(pb.getCore());
+        } else {
+            LOG.warn("Missing core for {} function in image", pb.getKind());
+        }
+        return function;
+    }
+
+    private FunctionCorePB toCoreProto() {
+        FunctionCorePB.Builder builder = FunctionCorePB.newBuilder()
+                .setFid(functionId)
+                .setHasVarArgs(hasVarArgs)
+                .setUserVisible(userVisible);
+        if (name != null) {
+            builder.setName(name.toProto());
+        }
+        if (retType != null) {
+            builder.setRetType(TypeProtoConverter.toProto(retType));
+        }
+        if (argTypes != null) {
+            for (Type argType : argTypes) {
+                if (argType != null) {
+                    builder.addArgTypes(TypeProtoConverter.toProto(argType));
+                }
+            }
+        }
+        if (argNames != null) {
+            StringListPB.Builder names = StringListPB.newBuilder();
+            for (String argName : argNames) {
+                if (argName != null) {
+                    names.addValues(argName);
+                }
+            }
+            builder.setArgNames(names);
+        }
+        if (binaryType != null) {
+            builder.setBinaryType(ProtoEnums.toProto(binaryType, FunctionCorePB.BinaryType.class));
+        }
+        if (location != null) {
+            HdfsURIPB.Builder uri = HdfsURIPB.newBuilder();
+            if (location.getLocation() != null) {
+                uri.setLocation(location.getLocation());
+            }
+            builder.setLocation(uri);
+        }
+        if (checksum != null) {
+            builder.setChecksum(checksum);
+        }
+        if (aggStateDesc != null) {
+            builder.setAggStateDesc(TypeProtoConverter.toProto(aggStateDesc));
+        }
+        if (legacyCloudConfiguration != null) {
+            builder.setCloudConfiguration(CloudConfigurationPB.getDefaultInstance());
+        }
+        if (cloudConfigurationProperties != null) {
+            builder.setCloudConfigurationProperties(ProtoMaps.toStringMapProto(cloudConfigurationProperties));
+        }
+        if (inputType != null) {
+            builder.setInputType(inputType);
+        }
+        if (strict) {
+            builder.setStrict(true);
+        }
+        return builder.build();
+    }
+
+    private void fillFromCoreProto(FunctionCorePB pb) {
+        functionId = pb.getFid();
+        if (pb.hasName()) {
+            name = FunctionName.fromProto(pb.getName());
+        } else {
+            LOG.warn("Missing name for image function {}", functionId);
+        }
+        if (pb.hasRetType()) {
+            retType = TypeProtoConverter.fromProto(pb.getRetType());
+        } else {
+            LOG.warn("Missing return type for image function {}", name);
+        }
+        argTypes = new Type[pb.getArgTypesCount()];
+        for (int i = 0; i < argTypes.length; i++) {
+            argTypes[i] = TypeProtoConverter.fromProto(pb.getArgTypes(i));
+        }
+        if (pb.hasArgNames()) {
+            List<String> names = pb.getArgNames().getValuesList();
+            if (names.isEmpty() || names.size() == argTypes.length) {
+                argNames = names.toArray(new String[0]);
+            } else {
+                LOG.warn("Ignoring {} argument names for image function {} with {} argument types",
+                        names.size(), name, argTypes.length);
+            }
+        }
+        if (pb.hasHasVarArgs()) {
+            hasVarArgs = pb.getHasVarArgs();
+        }
+        if (pb.hasUserVisible()) {
+            userVisible = pb.getUserVisible();
+        }
+        if (pb.hasBinaryType()) {
+            binaryType = ProtoEnums.fromProto(pb.getBinaryType(), pb.getBinaryTypeValue(), TFunctionBinaryType.class, binaryType);
+        }
+        if (pb.hasLocation()) {
+            location = new HdfsURI(pb.getLocation().getLocation());
+        }
+        if (pb.hasChecksum()) {
+            checksum = pb.getChecksum();
+        }
+        if (pb.hasAggStateDesc()) {
+            aggStateDesc = TypeProtoConverter.fromProto(pb.getAggStateDesc());
+        }
+        if (pb.hasCloudConfiguration()) {
+            legacyCloudConfiguration = new CloudConfiguration();
+        }
+        if (pb.hasCloudConfigurationProperties()) {
+            cloudConfigurationProperties = ProtoMaps.fromStringMapProto(pb.getCloudConfigurationProperties());
+        }
+        if (pb.hasInputType()) {
+            inputType = pb.getInputType();
+        }
+        if (pb.hasStrict()) {
+            strict = pb.getStrict();
+        }
+        gsonPostProcess();
     }
 
     public void setInputType(String inputType) {
@@ -283,6 +482,21 @@ public class Function implements Writable, GsonPostProcessable {
 
     public String getInputType() {
         return inputType;
+    }
+
+    public void setStrict(boolean strict) {
+        this.strict = strict;
+    }
+
+    public boolean isStrict() {
+        return strict;
+    }
+
+    // Puts "strict" = "true" in `properties` for a strict function. Not strict is the default and is left out.
+    protected void addStrictProperty(Map<String, String> properties) {
+        if (strict) {
+            properties.put(CreateFunctionStmt.STRICT_KEY, "true");
+        }
     }
 
     public FunctionName getFunctionName() {
@@ -879,6 +1093,9 @@ public class Function implements Writable, GsonPostProcessable {
         if (inputType != null) {
             fn.setInput_type(inputType);
         }
+        if (strict) {
+            fn.setStrict(true);
+        }
         fn.setCould_apply_dict_optimize(couldApplyDictOptimize);
         return fn;
     }
@@ -924,6 +1141,8 @@ public class Function implements Writable, GsonPostProcessable {
                 return CreateFunctionStmt.TYPE_STARROCKS_JAR;
             case PYTHON:
                 return CreateFunctionStmt.TYPE_STARROCKS_PYTHON;
+            case WASM:
+                return CreateFunctionStmt.TYPE_STARROCKS_WASM;
             default:
                 return null;
         }

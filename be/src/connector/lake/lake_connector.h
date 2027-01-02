@@ -120,6 +120,16 @@ private:
                                      int64_t local_disk_bytes);
     void update_realtime_counter(Chunk* chunk);
     void update_counter(RuntimeState* state);
+    void _init_vector_index_counters();
+    void _init_gin_counters();
+    void _init_prepared_split_counters();
+    void _init_seed_vector_index_counters();
+    void _init_tablet_prepare_counters();
+    void _update_vector_index_counters(const OlapReaderStatistics& reader_stats);
+    void _update_prepared_split_counters(const OlapReaderStatistics& reader_stats);
+    void _update_seed_vector_index_counters(const OlapReaderStatistics& reader_stats);
+    void _update_tablet_prepare_counters(const OlapReaderStatistics& reader_stats);
+    void _update_gin_counters(const OlapReaderStatistics& reader_stats);
     void refresh_reusable_reader_key();
     const pipeline::LakeSplitContext* reusable_child_context(pipeline::ScanMorsel& morsel) const;
     Status rebuild_scan_conjuncts(RuntimeState* state);
@@ -202,6 +212,7 @@ private:
     RuntimeProfile::Counter* _io_timer = nullptr;
     RuntimeProfile::Counter* _read_compressed_counter = nullptr;
     RuntimeProfile::Counter* _decompress_timer = nullptr;
+    RuntimeProfile::Counter* _page_decode_timer = nullptr;
     RuntimeProfile::Counter* _read_uncompressed_counter = nullptr;
     RuntimeProfile::Counter* _raw_rows_counter = nullptr;
     RuntimeProfile::Counter* _pred_filter_counter = nullptr;
@@ -307,6 +318,7 @@ private:
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_blocks_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_skipped_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_pruned_segments_counter = nullptr;
+    RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_zone_map_pruned_segments_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_inline_rowsets_counter = nullptr;
     RuntimeProfile::Counter* _lake_initial_coarse_counter = nullptr;
     RuntimeProfile::Counter* _lake_refined_counter = nullptr;

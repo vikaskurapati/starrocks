@@ -26,11 +26,13 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -49,6 +51,28 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ReduceCastRuleTest {
+
+    @Test
+    public void testWideIntegerComparisonWithDouble() {
+        for (Type type : Arrays.asList(IntegerType.BIGINT, IntegerType.LARGEINT)) {
+            ColumnRefOperator id = new ColumnRefOperator(1, type, "id", false);
+            for (double value : new double[] {0x1.0p53, -0x1.0p53, 0x1.0p60, -0x1.0p60}) {
+                ConstantOperator literal = ConstantOperator.createDouble(value);
+                BinaryPredicateOperator explicit = new BinaryPredicateOperator(BinaryType.EQ,
+                        new CastOperator(FloatType.DOUBLE, id), literal);
+                assertEquals(FloatType.DOUBLE,
+                        new ReduceCastRule().apply(explicit, null).getChild(0).getType());
+                BinaryPredicateOperator implicit = new BinaryPredicateOperator(BinaryType.LT, id, literal);
+                assertEquals(FloatType.DOUBLE,
+                        new ImplicitCastRule().apply(implicit, null).getChild(0).getType());
+            }
+            for (long value : new long[] {9007199254740991L, -9007199254740991L}) {
+                BinaryPredicateOperator safe = new BinaryPredicateOperator(BinaryType.EQ,
+                        new CastOperator(FloatType.DOUBLE, id), ConstantOperator.createDouble(value));
+                assertEquals(id, new ReduceCastRule().apply(safe, null).getChild(0));
+            }
+        }
+    }
 
     @Test
     public void testDuplicateCastReduceFail() {
@@ -103,6 +127,34 @@ public class ReduceCastRuleTest {
         assertTrue(child instanceof CastOperator);
         ScalarOperator grandChild = child.getChild(0);
         assertEquals(OperatorType.CONSTANT, grandChild.getOpType());
+    }
+
+    @Test
+    public void testCastToBooleanIsNotReduced() {
+        // x -> boolean maps every non-zero value to 1, so the middle cast must stay (RB-1115, RB-1524)
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator intColumn = new ColumnRefOperator(0, IntegerType.INT, "i", true);
+        ScalarOperator tinyintColumn = new ColumnRefOperator(1, IntegerType.TINYINT, "v", true);
+        ScalarOperator[] operators = {
+                new CastOperator(IntegerType.TINYINT, new CastOperator(BooleanType.BOOLEAN, intColumn)),
+                new CastOperator(IntegerType.INT, new CastOperator(BooleanType.BOOLEAN, tinyintColumn)),
+                new CastOperator(IntegerType.BIGINT, new CastOperator(BooleanType.BOOLEAN, intColumn)),
+                new CastOperator(VarcharType.VARCHAR, new CastOperator(BooleanType.BOOLEAN, intColumn)),
+                new CastOperator(IntegerType.INT, new CastOperator(BooleanType.BOOLEAN, ConstantOperator.createInt(2))),
+        };
+        for (ScalarOperator operator : operators) {
+            ScalarOperator result = rule.apply(operator, null);
+            assertTrue(result instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBoolean(), result.toString());
+        }
+
+        // boolean -> tinyint -> int does not change the value and is still reduced
+        ScalarOperator boolColumn = new ColumnRefOperator(2, BooleanType.BOOLEAN, "b", true);
+        ScalarOperator result = rule.apply(
+                new CastOperator(IntegerType.INT, new CastOperator(IntegerType.TINYINT, boolColumn)), null);
+        assertTrue(result instanceof CastOperator);
+        assertEquals(boolColumn, result.getChild(0));
     }
 
     @Test
@@ -251,6 +303,43 @@ public class ReduceCastRuleTest {
     }
 
     @Test
+    public void testNarrowingIntegralCastIsNotReducedBelowFloat() {
+        // a LARGEINT out of the range of BIGINT is NULL after the inner cast, but not after a cast to DOUBLE or FLOAT
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator largeintColumn = new ColumnRefOperator(0, IntegerType.LARGEINT, "id_largeint", true);
+        for (Type parent : new Type[] {FloatType.DOUBLE, FloatType.FLOAT}) {
+            ScalarOperator result =
+                    rule.apply(new CastOperator(parent, new CastOperator(IntegerType.BIGINT, largeintColumn)), null);
+
+            assertEquals(parent, result.getType());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBigint());
+            Assertions.assertSame(largeintColumn, result.getChild(0).getChild(0));
+        }
+
+        // the cast to INT overflows wherever the cast to BIGINT does, so it is enough
+        ScalarOperator result = rule.apply(
+                new CastOperator(IntegerType.INT, new CastOperator(IntegerType.BIGINT, largeintColumn)), null);
+        assertTrue(result.getType().isInt());
+        assertEquals(largeintColumn, result.getChild(0));
+    }
+
+    @Test
+    public void testFloatToIntegralCastIsNotReducedBelowNarrowerIntegral() {
+        // -128.5 is -128 as BIGINT, which fits TINYINT, but a direct cast of -128.5 to TINYINT overflows to NULL
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator doubleColumn = new ColumnRefOperator(0, FloatType.DOUBLE, "id_double", true);
+        for (Type parent : new Type[] {IntegerType.TINYINT, IntegerType.INT}) {
+            ScalarOperator result =
+                    rule.apply(new CastOperator(parent, new CastOperator(IntegerType.BIGINT, doubleColumn)), null);
+
+            assertEquals(parent, result.getType());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBigint());
+        }
+    }
+
+    @Test
     public void testSameTypeCast() {
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
 
@@ -261,6 +350,20 @@ public class ReduceCastRuleTest {
 
         assertTrue(result.getType().isChar());
         assertEquals(OperatorType.CONSTANT, result.getOpType());
+    }
+
+    @Test
+    public void testComplexCastIsNotReducedWhenItChecksDecimalPrecision() {
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        Type decimal9 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 9, 0);
+        ScalarOperator array = new ColumnRefOperator(0, new ArrayType(decimal9), "a", true);
+        // An explicit cast turns an element with more than three digits into NULL, though the types match
+        ScalarOperator explicit = new CastOperator(new ArrayType(decimal3), array);
+        assertTrue(rule.apply(explicit, null) instanceof CastOperator);
+        // An implicit one keeps the elements, so it is reduced as before
+        ScalarOperator implicit = new CastOperator(new ArrayType(decimal3), array, true);
+        Assertions.assertFalse(rule.apply(implicit, null) instanceof CastOperator);
     }
 
     @Test

@@ -12,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 オブジェクトストレージ上のオブジェクトに対する署名付き HTTP GET URL を生成します。モデルサービスなどのクライアントは、アクセスキー (AK) やシークレットキー (SK) を提供せずに、URL の有効期間内にオブジェクトをダウンロードできます。
 
+これらの関数は v4.2.1 以降でサポートされています。
+
 現在、OSS などの S3 互換オブジェクトストレージのみをサポートしています。
 
 | 関数 | 入力 | 戻り値の型 |
@@ -50,7 +52,7 @@ FILE get_presigned_file(VARCHAR storage_volume, FILE file_expr [, BIGINT expirat
 
 `uri` のみを署名付き URL に置き換えた新しい FILE を返します。その他のフィールドは変更されません。`uri` が NULL、空文字列、または HTTP/HTTPS URL の場合、FILE をそのまま返します。
 
-非公開の画像や動画を `ai_complete` または `ai_embed` に渡すには `get_presigned_file` を使用します。モデルサービスは署名付き URL 全体を使用してオブジェクトを読み取ります。`get_presigned_url` が返す `VARCHAR` を直接 `ai_embed` に渡すと、URL 文字列の埋め込みベクトルが生成されます。[オブジェクトストレージ上の動画をベクトル化する](../ai-functions/ai_functions.mdx#video-embedding)を参照してください。
+非公開の画像や動画を `ai_complete` または `ai_embed` に渡すには `get_presigned_file` を使用します。モデルサービスは署名付き URL 全体を使用してオブジェクトを読み取ります。`get_presigned_url` が返す `VARCHAR` を直接 `ai_embed` に渡すと、URL 文字列の埋め込みベクトルが生成されます。[オブジェクトストレージ上の動画をベクトル化する](../ai-functions/ai_functions.mdx#オブジェクトストレージ上の動画をベクトル化する)を参照してください。
 
 ## 例
 

@@ -20,9 +20,14 @@ import com.starrocks.alter.reshard.presplit.LoadKind;
 import com.starrocks.alter.reshard.presplit.PreSplitProfile;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
+import com.starrocks.catalog.BlackHoleTable;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.InternalErrorCode;
@@ -36,6 +41,7 @@ import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.ProfilingExecPlan;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.fs.HdfsUtil;
 import com.starrocks.lake.LakeMetaVersionNotFoundException;
 import com.starrocks.listener.GlobalLoadJobListenerBus;
 import com.starrocks.load.DeleteMgr;
@@ -59,6 +65,7 @@ import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.QueryDetail.QueryMemState;
 import com.starrocks.qe.QueryState.MysqlStateType;
 import com.starrocks.qe.scheduler.Coordinator;
+import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.RunMode;
@@ -98,6 +105,7 @@ import com.starrocks.transaction.TransactionCommitFailedException;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.transaction.VisibleStateWaiter;
+import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -107,13 +115,19 @@ import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -121,7 +135,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 public class StmtExecutorTest {
     private static class DummyPlanNode extends PlanNode {
@@ -412,6 +428,8 @@ public class StmtExecutorTest {
         StmtExecutor plainExecutor = new StmtExecutor(UtFrameUtils.createDefaultCtx(), plainStmt);
         String plainResult = plainExecutor.getRedactedOriginStmtInString();
         Assertions.assertEquals("SELECT * FROM t0 WHERE id = 1", plainResult);
+        // not a copy: a statement without credentials is held in memory once
+        Assertions.assertSame(plainExecutor.getOriginStmtInString(), plainResult);
 
         // Case 2: INSERT ... SELECT FROM FILES should redact both key and secret.
         StatementBase insertSelectFilesStmt = SqlParser.parseSingleStatement(
@@ -427,6 +445,9 @@ public class StmtExecutorTest {
         Assertions.assertFalse(insertSelectFilesRedacted.contains("AKIA_STMT_EXECUTOR"));
         Assertions.assertFalse(insertSelectFilesRedacted.contains("STMT_EXECUTOR_SECRET"));
         Assertions.assertTrue(insertSelectFilesRedacted.contains("***"));
+        // redacted once per statement, and the statement that is executed or forwarded keeps its credentials
+        Assertions.assertSame(insertSelectFilesRedacted, insertSelectFilesExecutor.getRedactedOriginStmtInString());
+        Assertions.assertTrue(insertSelectFilesExecutor.getOriginStmtInString().contains("STMT_EXECUTOR_SECRET"));
 
         // Case 3: SELECT FROM FILES should redact secret.
         StatementBase selectFilesStmt = SqlParser.parseSingleStatement(
@@ -1028,7 +1049,7 @@ public class StmtExecutorTest {
                 "INSERT INTO t0 SELECT 1 WHERE FALSE", SqlModeHelper.MODE_DEFAULT);
         StmtExecutor executor = new StmtExecutor(ctx, stmt);
 
-        Table targetTable = new Table(Table.TableType.HIVE);
+        Table targetTable = tableWithTraits(Table.TableType.HIVE, HiveTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -1104,7 +1125,7 @@ public class StmtExecutorTest {
 
         // A blackhole table skips FE transaction begin/commit entirely, keeping the harness on the
         // shared load-counters tail where the 1265 warning is recorded.
-        Table targetTable = new Table(Table.TableType.BLACKHOLE);
+        Table targetTable = tableWithTraits(Table.TableType.BLACKHOLE, BlackHoleTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -1194,7 +1215,7 @@ public class StmtExecutorTest {
                 "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
         StmtExecutor executor = new StmtExecutor(ctx, stmt);
 
-        Table targetTable = new Table(Table.TableType.TABLE_FUNCTION);
+        Table targetTable = tableWithTraits(Table.TableType.TABLE_FUNCTION, TableFunctionTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -1260,6 +1281,261 @@ public class StmtExecutorTest {
                 "expected original sink error to propagate, got: " + ex.getMessage());
         // No FE transaction abort must be attempted for a table function (INSERT INTO FILES) sink.
         Assertions.assertEquals(0, abortCount.get());
+    }
+
+    @Test
+    public void testInsertIntoFilesChecksFileNamePrefixBeforeWriting(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        // An unload with file_name_prefix writes names without the query id. It must find out that an earlier
+        // unload already wrote files with that prefix, or that another one is still writing them, before any
+        // fragment starts, not after it overwrote them.
+        MetricRepo.init();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
+                "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "hdfs://127.0.0.1:9000/unload/");
+        properties.put("format", "csv");
+        properties.put("file_name_prefix", "orders_");
+        TableFunctionTable targetTable = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        new MockUp<InsertStmt>() {
+            @Mock
+            public Table getTargetTable() {
+                return targetTable;
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(ConnectContext context, String catalogName, String dbName) {
+                return null;
+            }
+        };
+
+        List<String> listedPatterns = new ArrayList<>();
+        List<FileStatus> existingFiles = new ArrayList<>();
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> props, boolean skipDir) {
+                listedPatterns.add(path);
+                return existingFiles;
+            }
+        };
+
+        ExecPlan execPlan = buildMinimalExecPlan(1);
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createInsertScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                            List<ScanNode> scanNodes,
+                                                            TDescriptorTable descTable, ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        AtomicInteger execCount = new AtomicInteger(0);
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void setLoadJobType(com.starrocks.thrift.TLoadJobType loadJobType) {
+            }
+
+            @Mock
+            public void setLoadJobId(Long jobId) {
+            }
+
+            @Mock
+            public void exec() {
+                execCount.incrementAndGet();
+                throw new RuntimeException("fragments started");
+            }
+
+            @Mock
+            public String getTrackingUrl() {
+                return "";
+            }
+        };
+
+        // an earlier unload left orders_0.csv: the statement fails and no fragment starts
+        existingFiles.add(new FileStatus(10, false, 1, 1024, 0,
+                new Path("hdfs://127.0.0.1:9000/unload/orders_0.csv")));
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+        Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains(
+                "file_name_prefix \"orders_\" is already used under \"hdfs://127.0.0.1:9000/unload/\""),
+                "expected the prefix check to fail the unload, got: " + ex.getMessage());
+        Assertions.assertEquals(0, execCount.get());
+        Assertions.assertEquals(List.of("hdfs://127.0.0.1:9000/unload/orders_*"), listedPatterns);
+
+        // another unload with the prefix is still writing under the path: no fragment starts
+        existingFiles.clear();
+        TableFunctionTable running = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        Assertions.assertTrue(running.claimFileNamePrefix());
+        try {
+            queryId = UUIDUtil.genUUID();
+            ctx.setQueryId(queryId);
+            ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+            ex = Assertions.assertThrows(Exception.class,
+                    () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+            Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains(
+                    "another unload is writing under \"hdfs://127.0.0.1:9000/unload/\" with file_name_prefix \"orders_\""),
+                    "expected the running unload to block this one, got: " + ex.getMessage());
+            Assertions.assertEquals(0, execCount.get());
+        } finally {
+            running.releaseFileNamePrefix();
+        }
+
+        // nothing is named with the prefix: the fragments start
+        queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        ex = Assertions.assertThrows(Exception.class, () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+        Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains("fragments started"),
+                "expected the unload to reach the coordinator, got: " + ex.getMessage());
+        Assertions.assertEquals(1, execCount.get());
+
+        // whatever the outcome, the statement released its claim on the path and prefix
+        TableFunctionTable next = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        Assertions.assertTrue(next.claimFileNamePrefix());
+        next.releaseFileNamePrefix();
+    }
+
+    // How the writers of the failed unload in runFailedInsertIntoFilesWithFileNamePrefix answer the wait.
+    private interface WritersStopWait {
+        boolean waitForWritersToStop() throws InterruptedException;
+    }
+
+    @Test
+    public void testInsertIntoFilesKeepsFileNamePrefixUntilWritersStop(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        // A failed unload with file_name_prefix has only asked its writers to stop, and they delete the files they
+        // committed by name. Until they report that they stopped, another unload with the prefix must be refused,
+        // not allowed to write files these writers may still delete.
+        runFailedInsertIntoFilesWithFileNamePrefix(coordinator, () -> true);
+    }
+
+    @Test
+    public void testInsertIntoFilesReleasesFileNamePrefixWhenWaitTimesOut(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        // the wait is bounded: the statement returns although some writers have not reported, and frees the prefix
+        runFailedInsertIntoFilesWithFileNamePrefix(coordinator, () -> false);
+    }
+
+    @Test
+    public void testInsertIntoFilesReleasesFileNamePrefixWhenWaitIsInterrupted(
+            @Mocked DefaultCoordinator coordinator) throws Exception {
+        try {
+            runFailedInsertIntoFilesWithFileNamePrefix(coordinator, () -> {
+                throw new InterruptedException("interrupted by test");
+            });
+            // the statement frees the prefix and keeps the interrupt for its caller
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private void runFailedInsertIntoFilesWithFileNamePrefix(DefaultCoordinator coordinator,
+                                                             WritersStopWait writersStopWait) throws Exception {
+        MetricRepo.init();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
+                "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "hdfs://127.0.0.1:9000/unload/");
+        properties.put("format", "csv");
+        properties.put("file_name_prefix", "orders_");
+        TableFunctionTable targetTable = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        new MockUp<InsertStmt>() {
+            @Mock
+            public Table getTargetTable() {
+                return targetTable;
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(ConnectContext context, String catalogName, String dbName) {
+                return null;
+            }
+        };
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> props, boolean skipDir) {
+                return new ArrayList<>();
+            }
+        };
+
+        ExecPlan execPlan = buildMinimalExecPlan(1);
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createInsertScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                            List<ScanNode> scanNodes,
+                                                            TDescriptorTable descTable, ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        AtomicLong waitedForMs = new AtomicLong(-1);
+        AtomicReference<String> claimWhileWaiting = new AtomicReference<>();
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void setLoadJobType(com.starrocks.thrift.TLoadJobType loadJobType) {
+            }
+
+            @Mock
+            public void setLoadJobId(Long jobId) {
+            }
+
+            @Mock
+            public void exec() {
+                throw new RuntimeException("a fragment failed");
+            }
+
+            @Mock
+            public boolean waitForTableFunctionTableSinksToStop(long timeoutMs) throws InterruptedException {
+                waitedForMs.set(timeoutMs);
+                TableFunctionTable another = new TableFunctionTable(
+                        List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+                try {
+                    another.claimFileNamePrefix();
+                    another.releaseFileNamePrefix();
+                    claimWhileWaiting.set("claimed");
+                } catch (StarRocksException e) {
+                    claimWhileWaiting.set(e.getMessage());
+                }
+                return writersStopWait.waitForWritersToStop();
+            }
+
+            @Mock
+            public String getTrackingUrl() {
+                return "";
+            }
+        };
+
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> new StmtExecutor(ctx, stmt).handleDMLStmt(execPlan, stmt));
+        Assertions.assertTrue(ex.getMessage() != null && ex.getMessage().contains("a fragment failed"),
+                "expected the fragment error, got: " + ex.getMessage());
+        // the statement waited for its writers while it still held the path and prefix
+        Assertions.assertTrue(waitedForMs.get() > 0, "waited " + waitedForMs.get());
+        Assertions.assertTrue(claimWhileWaiting.get() != null && claimWhileWaiting.get().contains(
+                "another unload is writing under \"hdfs://127.0.0.1:9000/unload/\" with file_name_prefix \"orders_\""),
+                "expected the claim to be held while waiting, got: " + claimWhileWaiting.get());
+
+        // once the statement returned, the path and prefix are free again
+        TableFunctionTable next = new TableFunctionTable(
+                List.of(new Column("k1", IntegerType.INT)), properties, new SessionVariable());
+        Assertions.assertTrue(next.claimFileNamePrefix());
+        next.releaseFileNamePrefix();
     }
 
     @Test
@@ -2845,6 +3121,241 @@ public class StmtExecutorTest {
         }
     }
 
+    // ---- the state a query's profile reports ----
+
+    // Query State of the profile snapshots taken while an attempt runs, and of the final profiles.
+    private static final List<String> SNAPSHOT_STATES = Lists.newArrayList();
+    private static final List<String> FINAL_STATES = Lists.newArrayList();
+    // Whether the state said "running" each time a failed attempt was handed over to be retried.
+    private static final List<Boolean> RUNNING_AT_RETRY = Lists.newArrayList();
+
+    private interface FetchResult {
+        RowBatch next(ConnectContext ctx) throws Exception;
+    }
+
+    // What the coordinator hands out when a BE failed, or the query was killed, and the BE sent its statistics along:
+    // the state is an error by then, and the batch carries the failure instead of an exception.
+    private static RowBatch failedBatch(ConnectContext ctx, InternalErrorCode code, String msg) {
+        ctx.getState().setError(msg);
+        RowBatch batch = new RowBatch();
+        batch.setStatus(Status.internalError(msg));
+        batch.setInternalErrorCode(code);
+        PQueryStatistics statistics = new PQueryStatistics();
+        statistics.scanRows = 7L;
+        statistics.returnedRows = 0L;
+        batch.setQueryStatistics(statistics);
+        return batch;
+    }
+
+    private static String queryStateOf(RuntimeProfile profile) {
+        return profile.getChild("Summary").getInfoString(ProfileManager.QUERY_STATE);
+    }
+
+    // Runs "SELECT 1" with a profile through execute(). Attempt n ends the way fetches[n - 1] says.
+    private static ConnectContext runProfiledQuery(DefaultCoordinator coordinator, FetchResult... fetches)
+            throws Exception {
+        SNAPSHOT_STATES.clear();
+        FINAL_STATES.clear();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        ctx.getSessionVariable().setEnableProfile(true);
+        // Keep the statement off the FE-side constant fast path so it goes through a coordinator.
+        ctx.getSessionVariable().setEnableConstantExecuteInFE(false);
+        // A command starts from a state that is neither finished nor failed.
+        ctx.getState().reset();
+        String sql = "SELECT 1";
+        StatementBase stmt = SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT);
+        stmt.setOrigStmt(new OriginStatement(sql, 0));
+        StmtExecutor executor = new StmtExecutor(ctx, stmt);
+
+        // This harness has no leader elected, so keep execute() on the local path.
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public boolean isForwardToLeader() {
+                return false;
+            }
+        };
+        // No warehouse is registered in this harness; the counter is not what is under test.
+        new MockUp<WarehouseMetricMgr>() {
+            @Mock
+            public static void increaseUnfinishedQueries(Long warehouseId, Long delta) {
+            }
+        };
+        new MockUp<StatementPlanner>() {
+            @Mock
+            public static ExecPlan plan(StatementBase ignoredStmt, ConnectContext ignoredCtx) {
+                return buildMinimalExecPlan(1);
+            }
+        };
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createQueryScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                           List<ScanNode> scanNodes, TDescriptorTable descTable,
+                                                           ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        // The minimal plan has no sinks for the real conversion to visit.
+        new MockUp<ProfilingExecPlan>() {
+            @Mock
+            public static ProfilingExecPlan buildFrom(ExecPlan execPlan) {
+                return null;
+            }
+        };
+        AtomicInteger attempts = new AtomicInteger();
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void execWithQueryDeployExecutor(ConnectContext context) {
+            }
+
+            // Non-null so the wrap-up actually walks into profile processing.
+            @Mock
+            public RuntimeProfile getQueryProfile() {
+                return new RuntimeProfile("Execution");
+            }
+
+            @Mock
+            public void setTopProfileSupplier(Supplier<RuntimeProfile> supplier) {
+                if (supplier != null) {
+                    SNAPSHOT_STATES.add(queryStateOf(supplier.get()));
+                }
+            }
+
+            @Mock
+            public boolean tryProcessProfileAsync(Consumer<Boolean> task) {
+                FINAL_STATES.add(queryStateOf(Deencapsulation.getField(executor, "profile")));
+                return false;
+            }
+
+            @Mock
+            public RowBatch getNext() throws Exception {
+                return fetches[attempts.getAndIncrement()].next(ctx);
+            }
+        };
+
+        executor.execute();
+        Assertions.assertEquals(fetches.length, attempts.get());
+        return ctx;
+    }
+
+    @Test
+    public void testFinalProfileOfSucceededQueryIsFinished(@Mocked DefaultCoordinator coordinator) throws Exception {
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> new RowBatch());
+
+        Assertions.assertEquals(List.of("Running"), SNAPSHOT_STATES);
+        Assertions.assertEquals(List.of("Finished"), FINAL_STATES);
+        Assertions.assertEquals(MysqlStateType.EOF, ctx.getState().getStateType());
+    }
+
+    @Test
+    public void testFinalProfileOfQueryFailedOnBackendIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        ConnectContext ctx = runProfiledQuery(coordinator,
+                c -> failedBatch(c, InternalErrorCode.INTERNAL_ERR, "Expr evaluate meet error"));
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertTrue(ctx.getState().getErrorMessage().contains("Expr evaluate meet error"));
+    }
+
+    @Test
+    public void testFinalProfileOfQueryFailedInFrontendIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        // Nothing but the exception tells that the client is gone: no BE reported a failure.
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> {
+            throw new IOException("Broken pipe");
+        });
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertEquals(QueryState.ErrType.IO_ERR, ctx.getState().getErrType());
+    }
+
+    @Test
+    public void testFinalProfileOfFailureWithoutMessageIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        // What sending the result throws after the FE closed the channel of a client that left during planning.
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> {
+            throw new ClosedChannelException();
+        });
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertEquals(QueryState.ErrType.IO_ERR, ctx.getState().getErrType());
+    }
+
+    @Test
+    public void testFinalProfileOfQueryFailedWithErrorIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> {
+            throw new OutOfMemoryError("Java heap space");
+        });
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertEquals(QueryState.ErrType.INTERNAL_ERR, ctx.getState().getErrType());
+    }
+
+    @Test
+    public void testProfileOfRetriedQueryReportsTheRunningAttempt(@Mocked DefaultCoordinator coordinator)
+            throws Exception {
+        int oldRetryTime = Config.max_query_retry_time;
+        Config.max_query_retry_time = 2;
+        try {
+            ConnectContext ctx = runProfiledQuery(coordinator,
+                    c -> failedBatch(c, InternalErrorCode.CANCEL_NODE_NOT_ALIVE_ERR, "Backend node not found."),
+                    c -> new RowBatch());
+
+            Assertions.assertEquals(List.of("Running", "Running"), SNAPSHOT_STATES);
+            Assertions.assertEquals(List.of("Finished"), FINAL_STATES);
+            Assertions.assertEquals(MysqlStateType.EOF, ctx.getState().getStateType());
+            Assertions.assertEquals("", ctx.getState().getErrorMessage());
+            Assertions.assertTrue(ctx.getState().isQuery(), "the retry is still audited as a query");
+        } finally {
+            Config.max_query_retry_time = oldRetryTime;
+        }
+    }
+
+    @Test
+    public void testQueryStaysRunningWhileItsRetryIsPrepared(@Mocked DefaultCoordinator coordinator) throws Exception {
+        RUNNING_AT_RETRY.clear();
+        new MockUp<ExecuteExceptionHandler>() {
+            @Mock
+            public static void handle(Exception e, ExecuteExceptionHandler.RetryContext context) {
+                // A client that disconnects now stops the query only if its state says it is running.
+                RUNNING_AT_RETRY.add(ConnectContext.get().getState().isRunning());
+            }
+        };
+        int oldRetryTime = Config.max_query_retry_time;
+        Config.max_query_retry_time = 2;
+        try {
+            runProfiledQuery(coordinator, c -> {
+                throw new RpcException("host", "connection refused");
+            }, c -> new RowBatch());
+
+            Assertions.assertEquals(List.of(true), RUNNING_AT_RETRY);
+            Assertions.assertEquals(List.of("Finished"), FINAL_STATES);
+        } finally {
+            Config.max_query_retry_time = oldRetryTime;
+        }
+    }
+
+    @Test
+    public void testStatisticsOfFailedBatchKeepTheErrorState() {
+        for (boolean isOutfileQuery : new boolean[] {false, true}) {
+            ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+            ctx.setQueryId(UUIDUtil.genUUID());
+            StatementBase stmt = SqlParser.parseSingleStatement("select 1", SqlModeHelper.MODE_DEFAULT);
+            stmt.setOrigStmt(new OriginStatement("select 1", 0));
+            StmtExecutor executor = new StmtExecutor(ctx, stmt);
+
+            RowBatch batch = failedBatch(ctx, InternalErrorCode.INTERNAL_ERR, "disk full");
+            executor.processQueryStatisticsFromResult(batch, null, isOutfileQuery);
+
+            Assertions.assertTrue(ctx.getState().isError(), "isOutfileQuery=" + isOutfileQuery);
+            Assertions.assertEquals(7L, executor.getQueryStatisticsForAuditLog().scanRows);
+        }
+    }
+
     // ---- a plain insert on never-written partitions that lost the race at commit is retried once ----
 
     private static final AtomicInteger DML_ATTEMPTS = new AtomicInteger();
@@ -3037,7 +3548,7 @@ public class StmtExecutorTest {
         InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
                 "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
         StmtExecutor executor = new StmtExecutor(ctx, stmt);
-        Table targetTable = new Table(Table.TableType.BLACKHOLE);
+        Table targetTable = tableWithTraits(Table.TableType.BLACKHOLE, BlackHoleTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -3155,5 +3666,15 @@ public class StmtExecutorTest {
         Assertions.assertEquals(1, DML_ATTEMPTS.get());
         Assertions.assertEquals(1, PLAN_COUNT.get());
         Assertions.assertTrue(ctx.getState().isError());
+    }
+
+    // A bare table of the given type that INSERT treats like the table class whose write traits it carries.
+    private static Table tableWithTraits(Table.TableType type, Set<TableWriteTrait> traits) {
+        return new Table(type) {
+            @Override
+            public Set<TableWriteTrait> getWriteTraits() {
+                return traits;
+            }
+        };
     }
 }

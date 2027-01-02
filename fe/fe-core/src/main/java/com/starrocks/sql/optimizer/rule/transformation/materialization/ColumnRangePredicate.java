@@ -252,7 +252,8 @@ public class ColumnRangePredicate extends RangePredicate {
     private ScalarOperator toScalarOperatorImpl(TreeRangeSet<ConstantOperator> ranges) {
         List<ScalarOperator> orOperators = Lists.newArrayList();
         // process in predicates
-        Set<Range<ConstantOperator>> rangeSet = ranges.asRanges();
+        // Copy: asRanges() is a live view, and removeAll below would empty this predicate.
+        Set<Range<ConstantOperator>> rangeSet = Sets.newLinkedHashSet(ranges.asRanges());
         Set<Range<ConstantOperator>> equalRangeSet = Sets.newHashSet();
         rangeSet.forEach(r -> {
             if (isEqualRange(r)) {
@@ -372,12 +373,13 @@ public class ColumnRangePredicate extends RangePredicate {
             return false;
         }
         ColumnRangePredicate that = (ColumnRangePredicate) o;
-        return Objects.equals(columnRef, that.columnRef) && Objects.equals(columnRanges, that.columnRanges);
+        // compare the expression, not only its column: a range on substr(c, 1, 2) says nothing about c
+        return Objects.equals(expression, that.expression) && Objects.equals(columnRanges, that.columnRanges);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(columnRef, columnRanges);
+        return Objects.hash(expression, columnRanges);
     }
 
     private boolean isEqualRange(Range<ConstantOperator> range) {

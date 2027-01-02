@@ -63,8 +63,9 @@ public class IcebergPartitionRowCountTest {
         // the real total larger, and extrapolation never scales above the bound.
         Assertions.assertEquals(800, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 200, 0));
         Assertions.assertEquals(50, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 950, 0));
-        // Over-counted deletes (more delete records than rows) clamp to 1.
-        Assertions.assertEquals(1, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 2000, 0));
+        // Deletes that may cover every row leave no lower bound: the partition may be empty.
+        Assertions.assertEquals(-1, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 1000, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.liveRowCountForExtrapolation(1000, 2000, 0));
     }
 
     @Test
@@ -109,5 +110,17 @@ public class IcebergPartitionRowCountTest {
         Snapshot snapshot = Mockito.mock(Snapshot.class);
         Mockito.when(snapshot.summary()).thenReturn(summary);
         return snapshot;
+    }
+
+    @Test
+    public void testExactRowCount() {
+        Assertions.assertEquals(1000, IcebergPartitionTraits.exactRowCount(1000, 0, 0));
+        // any delete, or a delete count that is unknown, makes record_count only a bound
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, 1, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, 0, 1));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, -1, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, 0, -1));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(0, 0, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(-1, 0, 0));
     }
 }

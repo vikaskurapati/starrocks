@@ -15,12 +15,18 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
@@ -696,6 +702,50 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         assertContains(plan, "ColumnAccessPath: [/st1/s1]");
     }
 
+    // Whether the plan computes the expression only in an input of the outer join. The plan prints the nodes top down, and
+    // "|----" starts the first input.
+    private static boolean isOnlyBelowOuterJoin(String plan, String expr) {
+        Assertions.assertTrue(plan.contains(expr), plan);
+        return plan.indexOf(expr) > startOfJoinInputs(plan);
+    }
+
+    private static int startOfJoinInputs(String plan) {
+        int join = plan.indexOf("OUTER JOIN");
+        Assertions.assertTrue(join >= 0, plan);
+        return plan.indexOf("|----", join);
+    }
+
+    @Test
+    public void testExpressionNotNullOnNullRowStaysAboveOuterJoin() throws Exception {
+        // an unmatched row has a NULL v2, and array_position([10, 20], NULL) is 0
+        for (String expr : List.of("array_position([10,20], ", "array_contains([10,20], ")) {
+            String arg = expr + "x.v2)";
+            for (String sql : List.of(
+                    "select a.v1, " + arg + " from pc0 a left join t0 x on a.v1 = x.v1",
+                    "select a.v1, " + arg + " from t0 x right join pc0 a on a.v1 = x.v1",
+                    "select a.v1, " + arg + " from pc0 a full join t0 x on a.v1 = x.v1",
+                    "select a.v1 from pc0 a left join t0 x on a.v1 = x.v1 where " + arg + " = 0")) {
+                String plan = getFragmentPlan(sql);
+                Assertions.assertFalse(isOnlyBelowOuterJoin(plan, expr), sql + "\n" + plan);
+            }
+        }
+
+        // NULL on such a row, or evaluated before it is made up
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
+                "select a.v1, array_contains(x.a1, 5) from t0 a left join pc0 x on a.v1 = x.v1"), "array_contains("));
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan("select a.v1, array_join(cast(x.a1 as array<string>), ',', " +
+                "coalesce(cast(x.v1 as string), '-')) from t0 a left join pc0 x on a.v1 = x.v1"), "array_join("));
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
+                "select a.v1, x.map1[1] from t0 a left join pc0 x on a.v1 = x.v1"), "[1]"));
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
+                "select a.v1, array_position([10,20], a.v2) from t0 a left join pc0 x on a.v1 = x.v1"), "array_position("));
+        // used above the join and in its on-predicate
+        String plan = getFragmentPlan("select a.v1, array_position([10,20], x.v2) from pc0 a left join t0 x " +
+                "on a.v1 = array_position([10,20], x.v2)");
+        Assertions.assertFalse(isOnlyBelowOuterJoin(plan, "array_position([10,20], "), plan);
+        Assertions.assertTrue(plan.lastIndexOf("array_position([10,20], ") > startOfJoinInputs(plan), plan);
+    }
+
     @Test
     public void testNoEqualsJoin() throws Exception {
         String sql = "select st2.s2, st4.ss3.s31 from t0" +
@@ -716,8 +766,8 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         String plan = getVerboseExplain(sql);
         assertContains(plan, "  5:NESTLOOP JOIN\n" +
                 "  |  join op: RIGHT OUTER JOIN\n" +
-                "  |  other join predicates: cast([14: expr, INT, true] as BIGINT) + 1 >= [1: v1, BIGINT, true] + 2\n" +
-                "  |  other predicates: [15: expr, INT, true] = 2");
+                "  |  other join predicates: cast([15: expr, INT, true] as BIGINT) + 1 >= [1: v1, BIGINT, true] + 2\n" +
+                "  |  other predicates: [14: expr, INT, true] = 2");
         assertContains(plan, "ColumnAccessPath: [/st1/s2, /st2/s2, /st3/s1, /st4/ss3/s31]");
     }
 
@@ -942,6 +992,39 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testRepeatedCharSubfieldReadKeepsSubColumnPath() throws Exception {
+        // A CHAR read of a JSON subfield is recorded as VARCHAR, because CHAR is not a type a flat
+        // sub-column can be stored as. normalizePath() merges two recordings of the same leaf with
+        // deriveCompatibleValueType, which compares primitive types and falls through to JSON when
+        // they differ -- so the recorded type and the type being merged in have to be normalized on
+        // the same terms. They were not: ColumnAccessPath normalized, the collector's own AccessPath
+        // did not, and any subfield read as CHAR more than once (a projection and a predicate, two
+        // projections) degraded to reading the whole document instead of the sub-column.
+        String path = "ColumnAccessPath: [/j1/s(varchar(" + MAX_LEN + "))]";
+
+        assertContains(getVerboseExplain("select cast(j1->'$.s' as char) from js0"), path);
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char), upper(cast(j1->'$.s' as char)) from js0"), path);
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char) from js0 where cast(j1->'$.s' as char) = 'x'"), path);
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char(20)) from js0 where cast(j1->'$.s' as char(20)) = 'x'"), path);
+        // A width-declared and a length-less CHAR of the same leaf also have to agree.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char(20)) from js0 where cast(j1->'$.s' as char) = 'x'"), path);
+        // Mixing CHAR and VARCHAR used to degrade to JSON before the normalization; it no longer does.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char), cast(j1->'$.s' as varchar) from js0"), path);
+        // Control: VARCHAR alone was never affected either way.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as varchar) from js0 where cast(j1->'$.s' as varchar) = 'x'"), path);
+        // Genuinely incompatible reads must still fall back to reading the document.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char), cast(j1->'$.s' as bigint) from js0"),
+                "ColumnAccessPath: [/j1/s(json)]");
+    }
+
+    @Test
     public void testJsonPathMerge() throws Exception {
         String sql = "select " +
                 "get_json_int(j1, '$.a.b.c1'), " +
@@ -979,6 +1062,19 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         sql = "select get_json_int(j1, '$.q') from js0;";
         plan = getVerboseExplain(sql);
         assertContains(plan, "ColumnAccessPath: [/j1/q(bigint(20))]");
+    }
+
+    @Test
+    public void testJsonPruneKeyWithDash() throws Exception {
+        // A key with '-' is a simple path like any other. It used to fail the key pattern and turn into the whole
+        // column, and then no path read from the column was pruned.
+        String sql = "select json_query(j1, '$.a-b'), json_query(j1, '$.c') from js0;";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/a-b(json), /j1/c(json)]");
+
+        sql = "select json_query(j1, '$.x.a-b[1]'), get_json_int(j1, '$.c') from js0;";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/c(bigint(20)), /j1/x/a-b(json)]");
     }
 
     @Test
@@ -1182,7 +1278,7 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         plan = getVerboseExplain(sql);
         assertContains(plan, "abs[(get_json_double[([2: j1, JSON, true], '$.a');");
         assertContains(plan, "concat[(get_json_string[([2: j1, JSON, true], '$.b');");
-        assertContains(plan, "ColumnAccessPath: [/j1/a(double), /j1/b(varchar)]");
+        assertContains(plan, "ColumnAccessPath: [/j1/a(double), /j1/b(varchar(" + MAX_LEN + "))]");
 
         sql = "select abs(j1->'$.a'), concat(j1->'$.a', 'abc') from js0;";
         plan = getVerboseExplain(sql);
@@ -1212,7 +1308,7 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         plan = getFragmentPlan(sql);
         assertContains(plan, "CAST(get_json_string(2: j1, 'a') AS CHAR(5))");
         plan = getVerboseExplain(sql);
-        assertContains(plan, "ColumnAccessPath: [/j1/a(varchar)]");
+        assertContains(plan, "ColumnAccessPath: [/j1/a(varchar(" + MAX_LEN + "))]");
 
         sql = "select v1 from js0 where cast(j1->'a' as char(5)) = 'hello'";
         plan = getFragmentPlan(sql);

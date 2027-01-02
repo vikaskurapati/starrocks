@@ -851,7 +851,7 @@ public class ScalarApply2AnalyticRule extends TransformationRule {
 
         @Override
         public ScalarOperator visitLikePredicateOperator(LikePredicateOperator predicate, Void context) {
-            return new LikePredicateOperator(predicate.getLikeType(), cloneChildren(predicate));
+            return predicate.withChildren(cloneChildren(predicate));
         }
 
         @Override
@@ -862,7 +862,8 @@ public class ScalarApply2AnalyticRule extends TransformationRule {
 
         @Override
         public ScalarOperator visitCastOperator(CastOperator operator, Void context) {
-            return new CastOperator(operator.getType(), clone(operator.getChild(0)), operator.isImplicit());
+            return new CastOperator(operator.getType(), clone(operator.getChild(0)), operator.isImplicit(),
+                    operator.keepsDecimalOverflow());
         }
 
         @Override

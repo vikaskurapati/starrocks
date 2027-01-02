@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -217,6 +218,40 @@ TEST_F(ArraySortLambdaExprTest, invalid_comparator_error_is_not_cached) {
     ExprExecutor::close(ctxs, &_runtime_state);
 }
 
+// A NULL array stays NULL, it is not an empty array.
+TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
+    // A chunk of a single row takes the path that sorts into a ConstColumn.
+    for (const size_t num_rows : {size_t(3), size_t(1)}) {
+        auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+        auto rows = Int32Column::create();
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (i == 0) {
+                array->append_nulls(1);
+            } else {
+                array->append_datum(DatumArray{Datum((int32_t)4), Datum((int32_t)1), Datum((int32_t)3)});
+            }
+            rows->append(static_cast<int32_t>(i));
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(std::move(rows), 1);
+
+        auto* expr = make_array_sort(TExprOpcode::LT);
+        down_cast<FakeConstExpr*>(expr->get_child(0))->_column = std::move(array);
+        ExprContext ctx(expr);
+        std::vector<ExprContext*> ctxs = {&ctx};
+        ASSERT_OK(ExprExecutor::prepare(ctxs, &_runtime_state));
+        ASSERT_OK(ExprExecutor::open(ctxs, &_runtime_state));
+        auto result = ctx.evaluate(expr, chunk.get());
+        ASSERT_OK(result.status());
+        ASSERT_EQ(num_rows, result.value()->size());
+        EXPECT_EQ("NULL", result.value()->debug_item(0));
+        for (size_t i = 1; i < num_rows; ++i) {
+            EXPECT_EQ("[1,3,4]", result.value()->debug_item(i));
+        }
+        ExprExecutor::close(ctxs, &_runtime_state);
+    }
+}
+
 // Same defect as ArrayMapExpr::get_slot_ids, in ArraySortLambdaExpr: a comparator lambda whose
 // body contains a nested array_map that captures the comparator argument. The nested array_map
 // extracts array_length(x) as a common expression under a synthetic slot id, which used to leak
@@ -336,6 +371,54 @@ TEST_F(ArraySortLambdaExprTest, nested_array_map_in_comparator_captures_arg) {
     ASSERT_EQ(2, result->size());
 
     ExprExecutor::close(ctxs, &_runtime_state);
+}
+
+// Same destruction-order hazard as VectorizedLambdaFunctionExprTest.unclosed_ctx_destroyed_with_runtime_state_pool,
+// for ArraySortLambdaExpr: the ColumnRef that replaces the hoisted length(z) in the comparator must outlive an
+// ExprContext that nobody closed and that closes itself while the RuntimeState pool is being cleared.
+TEST_F(ArraySortLambdaExprTest, unclosed_ctx_destroyed_with_runtime_state_pool) {
+    auto state = std::make_unique<RuntimeState>();
+    ObjectPool* state_pool = state->obj_pool();
+
+    // (x, y) -> x < length(z). Only the lifecycle is exercised, so the comparator does not have to be a valid order.
+    LambdaFunction* comparator = make_comparator(TExprOpcode::LT);
+    Expr* pred = comparator->get_child(0);
+
+    TExprNode slot_node;
+    slot_node.node_type = TExprNodeType::SLOT_REF;
+    slot_node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+    slot_node.num_children = 0;
+    slot_node.__isset.slot_ref = true;
+    slot_node.slot_ref.slot_id = 2;
+    slot_node.slot_ref.tuple_id = 0;
+    slot_node.__set_is_nullable(true);
+
+    TExprNode length_node;
+    length_node.node_type = TExprNodeType::FUNCTION_CALL;
+    length_node.type = gen_type_desc(TPrimitiveType::INT);
+    length_node.num_children = 1;
+    length_node.__isset.fn = true;
+    length_node.fn.name.function_name = "length";
+    length_node.fn.fid = 30120;
+    length_node.fn.__isset.fid = true;
+    length_node.fn.binary_type = TFunctionBinaryType::BUILTIN;
+    auto* length_expr = _pool.add(new VectorizedFunctionCallExpr(length_node));
+    length_expr->add_child(_pool.add(new ColumnRef(slot_node)));
+    pred->_children[1] = length_expr;
+
+    auto* expr = _pool.add(new ArraySortLambdaExpr(TYPE_ARRAY_INT_DESC));
+    expr->add_child(make_array_expr());
+    expr->add_child(comparator);
+
+    // The context enters the RuntimeState pool before prepare() runs, as in create_tree_from_thrift.
+    ExprContext* ctx = state_pool->add(new ExprContext(expr));
+    ASSERT_OK(ctx->prepare(state.get()));
+    ASSERT_OK(ctx->open(state.get()));
+    // length(z) was hoisted out of the comparator.
+    ASSERT_NE(length_expr, pred->get_child(1));
+
+    // Deliberately do not close ctx: ~ExprContext closes it while the pool is being cleared.
+    state.reset();
 }
 
 } // namespace starrocks

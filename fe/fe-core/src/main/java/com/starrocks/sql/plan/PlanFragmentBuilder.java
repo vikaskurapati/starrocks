@@ -24,7 +24,6 @@ import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
-import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.JDBCTable;
@@ -57,6 +56,8 @@ import com.starrocks.common.LocalExchangerType;
 import com.starrocks.common.Pair;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.VectorSearchOptions;
+import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
@@ -232,6 +233,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CloneOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
@@ -239,9 +241,11 @@ import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldExpressionCollector;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.transformer.MatchGinProperties;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TFileScanType;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.thrift.TKeyRange;
 import com.starrocks.thrift.TPartitionType;
 import com.starrocks.thrift.TResultSinkType;
@@ -262,6 +266,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -274,7 +279,7 @@ import java.util.stream.Stream;
 
 import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
-import static com.starrocks.sql.common.ErrorType.UNSUPPORTED;
+import static com.starrocks.sql.common.ErrorType.USER_ERROR;
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.isColumnEqualConstant;
 import static com.starrocks.thrift.PlanNodesConstants.ROW_ID_COLUMN_NAME;
@@ -284,6 +289,10 @@ import static com.starrocks.thrift.PlanNodesConstants.ROW_ID_COLUMN_NAME;
  */
 public class PlanFragmentBuilder {
     private static final Logger LOG = LogManager.getLogger(PlanFragmentBuilder.class);
+
+    // Aggregate functions that only a meta scan can answer.
+    private static final Set<String> META_SCAN_ONLY_FUNCTIONS = Set.of(
+            FunctionSet.FLAT_JSON_META, FunctionSet.COLUMN_SIZE, FunctionSet.COLUMN_COMPRESSED_SIZE);
 
     private static final Set<String> TABLES_USING_EXACT_DB_MATCH = Set.of(
             LoadsSystemTable.NAME,
@@ -388,10 +397,8 @@ public class PlanFragmentBuilder {
         execPlan.getFragments().add(exchangeFragment);
     }
 
-    // Consistency guard for one_tablet_opt_max_tablet_rows: when a single scanned tablet is too large the
-    // logical one-tablet optimization is disabled at its source (Utils.isSelectedSingleTabletTooLarge in
-    // LogicalProperty), so the physical single-tablet gather output must be disabled too. Otherwise a now
-    // two-phase (shuffled, multi-instance) aggregation could be wrongly pinned to a single-tablet gather.
+    // The physical gather must respect the logical scan's size gate. Otherwise a two-phase
+    // aggregation could be pinned to a single instance, or a small range could regain an exchange.
     private static boolean hasOversizedSingleTablet(ExecPlan execPlan) {
         if (execPlan.getConnectContext() == null) {
             return false;
@@ -402,9 +409,10 @@ public class PlanFragmentBuilder {
         }
         for (ScanNode scanNode : execPlan.getScanNodes()) {
             if (scanNode instanceof OlapScanNode olapScanNode) {
-                if (Utils.isSelectedSingleTabletTooLarge(olapScanNode.getDesc().getTable(),
-                        olapScanNode.getSelectedIndexMetaId(), olapScanNode.getSelectedPartitionIds(),
-                        olapScanNode.getScanTabletIds(), maxTabletRows)) {
+                if (olapScanNode.getSingleTabletRangeTooLarge().orElseGet(() ->
+                        Utils.isSelectedSingleTabletTooLarge(olapScanNode.getDesc().getTable(),
+                                olapScanNode.getSelectedIndexMetaId(), olapScanNode.getSelectedPartitionIds(),
+                                olapScanNode.getScanTabletIds(), maxTabletRows))) {
                     return true;
                 }
             }
@@ -715,8 +723,12 @@ public class PlanFragmentBuilder {
                     .collect(Collectors.toSet());
             // Empty outputColumnIds means that the expression after ScanNode does not need any column from ScanNode.
             // However, at least one column needs to be output, so choose one column as the row carrier.
-            if (requiredColumns.isEmpty()) {
-                SlotDescriptor carrier = chooseRowCarrierSlot(node, scanNode, predicates, referenceTable, context);
+            // The ANN distance column is filled in by the BE after the storage read, so a scan that outputs nothing
+            // else still needs a carrier: without one its storage schema is empty.
+            Set<Integer> syntheticSlotIds = getSyntheticSlotIds(node);
+            if (syntheticSlotIds.containsAll(requiredColumns)) {
+                SlotDescriptor carrier =
+                        chooseRowCarrierSlot(node, scanNode, predicates, referenceTable, context, syntheticSlotIds);
                 if (carrier != null) {
                     requiredColumns.add(carrier.getId().asInt());
                 }
@@ -755,11 +767,22 @@ public class PlanFragmentBuilder {
             scanNode.setUnUsedOutputStringColumns(unUsedOutputColumnIds);
         }
 
+        private Set<Integer> getSyntheticSlotIds(PhysicalOlapScanOperator node) {
+            Set<Integer> ids = new HashSet<>();
+            VectorSearchOptions vectorSearchOptions = node.getVectorSearchOptions();
+            if (vectorSearchOptions != null && vectorSearchOptions.isEnableUseANN()) {
+                ids.add(vectorSearchOptions.getDistanceSlotId());
+            }
+            return ids;
+        }
+
         // Keeping the carrier off the wide predicate columns is what leaves them prunable after an index filter.
         private SlotDescriptor chooseRowCarrierSlot(PhysicalOlapScanOperator node, OlapScanNode scanNode,
                                                     List<ScalarOperator> predicates, OlapTable referenceTable,
-                                                    ExecPlan context) {
-            List<SlotDescriptor> slots = scanNode.getSlots();
+                                                    ExecPlan context, Set<Integer> syntheticSlotIds) {
+            List<SlotDescriptor> slots = scanNode.getSlots().stream()
+                    .filter(slot -> !syntheticSlotIds.contains(slot.getId().asInt()))
+                    .collect(Collectors.toList());
             if (slots.isEmpty()) {
                 return null;
             }
@@ -777,7 +800,9 @@ public class PlanFragmentBuilder {
                 return cheapest;
             }
 
-            SlotDescriptor rowIdCarrier = addRowIdCarrierSlot(scanNode, predicates, referenceTable, context);
+            // The ANN read path has not been taught to carry a virtual row id; use a real column there.
+            SlotDescriptor rowIdCarrier = syntheticSlotIds.isEmpty() ?
+                    addRowIdCarrierSlot(scanNode, predicates, referenceTable, context) : null;
             return rowIdCarrier != null ? rowIdCarrier : slots.get(0);
         }
 
@@ -895,7 +920,7 @@ public class PlanFragmentBuilder {
             }
             tupleDescriptor.computeMemLayout();
 
-            projectNode.setLimit(inputFragment.getPlanRoot().getLimit());
+            projectNode.setLimit(inputFragment.getPlanRoot().getOutputLimit());
             inputFragment.setPlanRoot(projectNode);
             inputFragment.setShortCircuit(context.isShortCircuit());
             return inputFragment;
@@ -910,7 +935,8 @@ public class PlanFragmentBuilder {
             Preconditions.checkState(!node.getColumnRefMap().isEmpty());
 
             // TODO(by satanson): At present we only support OlapTable
-            if (context.getConnectContext().getSessionVariable().isPushDownHeavyExprs() &&
+            // Short circuit reads the table columns only, it never evaluates the heavy exprs of the scan node.
+            if (context.getConnectContext().getSessionVariable().isPushDownHeavyExprs() && !context.isShortCircuit() &&
                     (inputFragment.getPlanRoot() instanceof OlapScanNode)) {
                 Map<ColumnRefOperator, ScalarOperator> heavyExprs = extractHeavyExprs(node);
                 Map<SlotId, Expr> heavyExprMap = Maps.newHashMap();
@@ -996,7 +1022,7 @@ public class PlanFragmentBuilder {
             }
             tupleDescriptor.computeMemLayout();
 
-            projectNode.setLimit(inputFragment.getPlanRoot().getLimit());
+            projectNode.setLimit(inputFragment.getPlanRoot().getOutputLimit());
             inputFragment.setPlanRoot(projectNode);
             currentExecGroup.add(projectNode);
             return inputFragment;
@@ -1102,9 +1128,27 @@ public class PlanFragmentBuilder {
             return paths;
         }
 
+        private static void checkOlapScanPartitionLimit(ConnectContext session, int selectedPartitionCount) {
+            if (session == null) {
+                return;
+            }
+            int limit = session.getSessionVariable().getScanOlapPartitionNumLimit();
+            if (limit > 0 && selectedPartitionCount > limit) {
+                String message = "Exceeded the limit of number of olap table partitions to be scanned. "
+                        + "Number of partitions allowed: " + limit
+                        + ", number of partitions to be scanned: " + selectedPartitionCount
+                        + ". Please adjust the SQL or change the limit by set variable scan_olap_partition_num_limit.";
+                LOG.warn("{} queryId: {}", message,
+                        session.getQueryId() == null ? "" : DebugUtil.printId(session.getQueryId()));
+                throw new StarRocksPlannerException(message, USER_ERROR);
+            }
+        }
+
         @Override
         public PlanFragment visitPhysicalOlapScan(OptExpression optExpr, ExecPlan context) {
             PhysicalOlapScanOperator node = (PhysicalOlapScanOperator) optExpr.getOp();
+            // Enforce the limit on the chosen scan, not on intermediate pruning during rewrite.
+            checkOlapScanPartitionLimit(context.getConnectContext(), node.getSelectedPartitionId().size());
 
             OlapTable referenceTable = (OlapTable) node.getTable();
             context.getDescTbl().addReferencedTable(referenceTable);
@@ -1113,6 +1157,13 @@ public class PlanFragmentBuilder {
 
             OlapScanNode scanNode = new OlapScanNode(context.getNextNodeId(), tupleDescriptor, "OlapScanNode",
                     node.getSelectedIndexMetaId(), context.getConnectContext().getCurrentComputeResource());
+            // Use the same decision for aggregation and direct output, even if
+            // histogram loading finishes or predicates are rewritten after optimization.
+            if (referenceTable.isRangeDistribution() && node.getSelectedTabletId() != null
+                    && node.getSelectedTabletId().size() == 1
+                    && optExpr.getLogicalProperty() != null && optExpr.getLogicalProperty().oneTabletProperty() != null) {
+                scanNode.setSingleTabletRangeTooLarge(!optExpr.getLogicalProperty().oneTabletProperty().supportOneTabletOpt);
+            }
             scanNode.setParallelRangeScan(node.isParallelRangeScan());
             scanNode.setGroupedRangeScan(node.isGroupedRangeScan());
             scanNode.setOrderedPhysicalCUniqueIds(node.getOrderedPhysicalCUniqueIds());
@@ -1176,6 +1227,7 @@ public class PlanFragmentBuilder {
 
             partitionCols = Sets.newHashSet();
             for (ScalarOperator predicate : predicates) {
+                predicate = MatchGinProperties.bindToScan(predicate, referenceTable, node.getColRefToColumnMetaMap());
                 Expr p = ScalarOperatorToExpr.buildExecExpression(predicate, formatterContext);
                 scanNode.getConjuncts().add(p);
 
@@ -1738,16 +1790,12 @@ public class PlanFragmentBuilder {
 
             hdfsScanNode.setLimit(node.getLimit());
             hdfsScanNode.setDataCacheOptions(node.getDataCacheOptions());
-            hdfsScanNode.updateAppliedDictStringColumns(node.getGlobalDicts().stream().
-                    map(entry -> entry.first).collect(Collectors.toSet()));
 
             tupleDescriptor.computeMemLayout();
             registerScanNode(node, hdfsScanNode, context);
 
             PlanFragment fragment =
                     new PlanFragment(context.getNextFragmentId(), hdfsScanNode, DataPartition.RANDOM);
-            fragment.setQueryGlobalDicts(node.getGlobalDicts());
-            fragment.setQueryGlobalDictExprs(getGlobalDictsExprs(node.getGlobalDictsExpr(), context));
             context.getFragments().add(fragment);
             return fragment;
         }
@@ -1879,6 +1927,7 @@ public class PlanFragmentBuilder {
             paimonScanNode.setScanOptimizeOption(node.getScanOptimizeOption());
             paimonScanNode.computeStatistics(optExpression.getStatistics());
             paimonScanNode.setTvrVersionRange(node.getTvrVersionRange());
+            paimonScanNode.setVectorSearchQuery(node.getVectorSearchQuery());
             currentExecGroup.add(paimonScanNode, true);
             try {
                 // set predicate
@@ -2177,9 +2226,6 @@ public class PlanFragmentBuilder {
                 PhysicalIcebergScanOperator op = node.cast();
                 icebergScanNode = new IcebergScanNode(context.getNextNodeId(), tupleDescriptor, planNodeName,
                         op.getTableFullMORParams(), op.getMORParams(), partitionIdGenerator);
-                icebergScanNode.updateAppliedDictStringColumns(
-                        ((PhysicalIcebergScanOperator) node).getGlobalDicts().stream()
-                                .map(entry -> entry.first).collect(Collectors.toSet()));
             } else {
                 PhysicalIcebergEqualityDeleteScanOperator op = node.cast();
                 icebergScanNode = new IcebergScanNode(context.getNextNodeId(), tupleDescriptor, planNodeName,
@@ -2260,11 +2306,6 @@ public class PlanFragmentBuilder {
 
             PlanFragment fragment =
                     new PlanFragment(context.getNextFragmentId(), icebergScanNode, DataPartition.RANDOM);
-            if (!isEqDeleteScan) {
-                fragment.setQueryGlobalDicts(((PhysicalIcebergScanOperator) node).getGlobalDicts());
-                fragment.setQueryGlobalDictExprs(
-                        getGlobalDictsExprs(((PhysicalIcebergScanOperator) node).getGlobalDictsExpr(), context));
-            }
             context.getFragments().add(fragment);
             return fragment;
         }
@@ -2328,6 +2369,7 @@ public class PlanFragmentBuilder {
             }
 
             metadataScanNode.setLimit(node.getLimit());
+            metadataScanNode.setDataCacheOptions(node.getDataCacheOptions());
 
             tupleDescriptor.computeMemLayout();
             registerScanNode(node, metadataScanNode, context);
@@ -2960,6 +3002,18 @@ public class PlanFragmentBuilder {
                     intermediateAggrExprs, removeDistinctFlags);
         }
 
+        private static boolean containsMetaScan(OptExpression optExpression) {
+            if (optExpression.getOp().getOpType() == OperatorType.PHYSICAL_META_SCAN) {
+                return true;
+            }
+            for (OptExpression child : optExpression.getInputs()) {
+                if (containsMetaScan(child)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         @Override
         public PlanFragment visitPhysicalHashAggregate(OptExpression optExpr, ExecPlan context) {
             PhysicalHashAggregateOperator node = (PhysicalHashAggregateOperator) optExpr.getOp();
@@ -2971,6 +3025,28 @@ public class PlanFragmentBuilder {
             }
 
             Map<ColumnRefOperator, CallOperator> aggregations = node.getAggregations();
+            // These functions have no backend implementation. They are markers that PushDownFlatJsonMetaToMetaScanRule
+            // and PushDownAggToMetaScanRule consume, turning them into a meta-scan read; the rules only match over a
+            // meta scan, which exists only when the queried table carries the [_META_] hint.
+            // A call still sitting here means the rewrite never fired, and letting it through buys nothing
+            // but the same failure from a backend, reported as "Invalid agg function plan: flat_json_meta
+            // with (arg type JSON, ...) backend [id=N]".
+            for (CallOperator aggCall : aggregations.values()) {
+                String fnName = aggCall.getFnName().toLowerCase(Locale.ROOT);
+                // A user-defined aggregate function can have the same name.
+                if (META_SCAN_ONLY_FUNCTIONS.contains(fnName)
+                        && aggCall.getFunction().getBinaryType() == TFunctionBinaryType.BUILTIN) {
+                    String example = "SELECT " + fnName + "(<" + (fnName.equals(FunctionSet.FLAT_JSON_META) ? "json " : "")
+                            + "column>) FROM <table>[_META_]";
+                    // The rules match AGGR -> PROJECT -> META_SCAN and nothing else, so they also fail to
+                    // fire for a query that does carry the hint but wraps the meta scan in a shape the
+                    // rules cannot see through -- a join, for one. Telling that user to add a hint they
+                    // already wrote sends them looking in the wrong place.
+                    throw new SemanticException(containsMetaScan(optExpr)
+                            ? fnName + " is only supported directly over the meta scan of a single table, as in: " + example
+                            : fnName + " requires the [_META_] hint on the queried table, for example: " + example);
+                }
+            }
             List<ColumnRefOperator> groupBys = node.getGroupBys();
             if (MapUtils.isEmpty(aggregations) && CollectionUtils.isEmpty(groupBys)) {
                 throw new StarRocksPlannerException(INTERNAL_ERROR, "invalid agg operator " +
@@ -3026,7 +3102,6 @@ public class PlanFragmentBuilder {
                             new AggregationNode(context.getNextNodeId(), inputFragment.getPlanRoot(),
                                     aggInfo);
                 } else if (!node.isSplit()) {
-                    rewriteAggDistinctFirstStageFunction(aggregateExprList);
                     AggregateInfo aggInfo = AggregateInfo.create(
                             groupingExpressions,
                             aggregateExprList,
@@ -3107,6 +3182,11 @@ public class PlanFragmentBuilder {
             }
             aggregationNode.setLocalLimit(node.getLocalLimit());
             aggregationNode.setStreamingPreaggregationMode(node.getNeededPreaggregationMode());
+            // A per-pipeline TopN without merge above the TopN local agg needs each group key once, so its forced
+            // pre-aggregation must keep the whole hash table. Every other forced pre-aggregation is merged by the
+            // parent aggregation and may be bounded in memory, unless the session turns the bound off.
+            aggregationNode.setBoundForcePreaggregation(!node.isTopNLocalAgg()
+                    && context.getConnectContext().getSessionVariable().isEnableBoundedForcePreaggregation());
             aggregationNode.setHasNullableGenerateChild();
             aggregationNode.computeStatistics(optExpr.getStatistics());
             aggregationNode.setGroupByMinMaxStats(node.getGroupByMinMaxStatistic());
@@ -3214,56 +3294,6 @@ public class PlanFragmentBuilder {
                 hasColocateChild |= hasColocateScanChild(child);
             }
             return hasColocateChild;
-        }
-
-        public void rewriteAggDistinctFirstStageFunction(List<FunctionCallExpr> aggregateExprList) {
-            int singleDistinctCount = 0;
-            int singleDistinctIndex = 0;
-            FunctionCallExpr functionCallExpr = null;
-            for (int i = 0; i < aggregateExprList.size(); ++i) {
-                FunctionCallExpr callExpr = aggregateExprList.get(i);
-                if (callExpr.isDistinct()) {
-                    ++singleDistinctCount;
-                    functionCallExpr = callExpr;
-                    singleDistinctIndex = i;
-                }
-            }
-            if (singleDistinctCount == 1) {
-                FunctionCallExpr replaceExpr = null;
-                final String functionName = functionCallExpr.getFunctionName();
-                if (functionName.equalsIgnoreCase(FunctionSet.COUNT)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_COUNT, functionCallExpr.getParams());
-                    replaceExpr.setFn(ExprUtils.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT,
-                            functionCallExpr.getFn().getArgs(),
-                            IS_NONSTRICT_SUPERTYPE_OF));
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equalsIgnoreCase(FunctionSet.SUM)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.MULTI_DISTINCT_SUM, functionCallExpr.getParams());
-                    Function multiDistinctSum = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                            functionCallExpr.getFn(), functionCallExpr.getChild(0).getType());
-                    replaceExpr.setFn(multiDistinctSum);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                } else if (functionName.equals(FunctionSet.ARRAY_AGG)) {
-                    replaceExpr = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, functionCallExpr.getParams());
-                    AggregateFunction fn = (AggregateFunction) ExprUtils.getArrayAggDistinctFunction(
-                            functionCallExpr.getFn().getArgs());
-                    if (fn == null) {
-                        throw new StarRocksPlannerException(UNSUPPORTED,
-                                "array_agg(distinct) does not support type %s", functionCallExpr.getChild(0).getType());
-                    }
-                    fn = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(
-                            fn, functionCallExpr.getFn().getArgs()[0], functionCallExpr.getFn().getReturnType());
-
-                    replaceExpr.setFn(fn);
-                    replaceExpr.getParams().setIsDistinct(false);
-                    replaceExpr.setType(functionCallExpr.getType());
-                }
-
-                Preconditions.checkState(replaceExpr != null, functionName + " does not support distinct");
-                aggregateExprList.set(singleDistinctIndex, replaceExpr);
-            }
         }
 
         // For SQL: select count(id_int) as a, sum(DISTINCT id_bigint) as b from test_basic group by id_int;
@@ -3792,6 +3822,8 @@ public class PlanFragmentBuilder {
                         leftFragment.getPlanRoot(), rightFragment.getPlanRoot(),
                         joinOperator, eqJoinConjuncts, otherJoinConjuncts);
 
+                ((HashJoinNode) joinNode).setOnlyNullAwareKeyConjuncts(joinExpr.onlyNullAwareKeyConjuncts);
+
                 // Set ASOF join conjunct if present
                 if (joinExpr.asofJoinConjunct != null) {
                     joinNode.setAsofJoinConjunct(joinExpr.asofJoinConjunct);
@@ -4002,11 +4034,11 @@ public class PlanFragmentBuilder {
                     call.setMergeAggFn();
                 }
 
-                // Only boolean/numeric/string type can be optimized via array_agg_distinct
-                if (call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG) &&
-                        call.getFnParams().exprs().size() == 1 && (
+                boolean distinctArrayAgg = call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG);
+                // Only boolean/numeric/string/date type can be optimized via array_agg_distinct
+                if (distinctArrayAgg && call.getFnParams().exprs().size() == 1 && (
                         call.getFn().getArgs()[0].isNumericType() || call.getFn().getArgs()[0].isStringType() ||
-                                call.getFn().getArgs()[0].isBoolean())) {
+                                call.getFn().getArgs()[0].isBoolean() || call.getFn().getArgs()[0].isDateType())) {
                     FunctionCallExpr newCall = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, call.getParams());
                     AggregateFunction fn =
                             (AggregateFunction) ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT,
@@ -4017,6 +4049,12 @@ public class PlanFragmentBuilder {
                     newCall.getParams().setIsDistinct(false);
                     newCall.setType(call.getType());
                     analyticFunction = newCall;
+                } else if (distinctArrayAgg) {
+                    // The generic array_agg window function removes duplicates only when the function is marked
+                    // distinct, which the analyzer does only with an ORDER BY
+                    AggregateFunction fn = (AggregateFunction) call.getFn().copy();
+                    fn.setIsDistinct(true);
+                    call.setFn(fn);
                 }
 
                 analyticFnCalls.add(analyticFunction);
@@ -4689,14 +4727,18 @@ public class PlanFragmentBuilder {
             public final List<Expr> conjuncts;
             public final Expr asofJoinConjunct;
             public final Map<SlotId, Expr> commonSubOperatorMap;
+            // Null aware left anti join: otherJoin only compares the join keys again.
+            public final boolean onlyNullAwareKeyConjuncts;
 
             public JoinExprInfo(List<Expr> eqJoinConjuncts, List<Expr> otherJoin, List<Expr> conjuncts,
-                                Expr asofJoinConjunct, Map<SlotId, Expr> commonSubOperatorMap) {
+                                Expr asofJoinConjunct, Map<SlotId, Expr> commonSubOperatorMap,
+                                boolean onlyNullAwareKeyConjuncts) {
                 this.eqJoinConjuncts = eqJoinConjuncts;
                 this.otherJoin = otherJoin;
                 this.conjuncts = conjuncts;
                 this.asofJoinConjunct = asofJoinConjunct;
                 this.commonSubOperatorMap = commonSubOperatorMap;
+                this.onlyNullAwareKeyConjuncts = onlyNullAwareKeyConjuncts;
             }
 
         }
@@ -4721,6 +4763,22 @@ public class PlanFragmentBuilder {
                 }
             }
             return commonSubExprMap;
+        }
+
+        /**
+         * (a, b) NOT IN (select x, y ...): a row of the subquery removes the outer row if no comparison is false for it.
+         * With a NULL in any key, BE pairs the row with the rows of the other side that may match, and leaves the decision
+         * to the other conjuncts. So all keys are checked again here, including the keys that cannot be NULL.
+         * <p>
+         * This is done after the join keys are fixed: in the ON predicate of the join, the condition of a key that cannot
+         * be NULL is the key itself.
+         */
+        private List<ScalarOperator> getNullAwareKeyConditions(List<ScalarOperator> keys) {
+            if (keys.size() < 2 || keys.stream().noneMatch(ScalarOperator::isNullable)) {
+                return List.of();
+            }
+            return keys.stream().map(key -> key.isNullable() ?
+                    Utils.compoundOr(key, new IsNullPredicateOperator(false, key)) : key).toList();
         }
 
         private JoinExprInfo buildJoinExpr(OptExpression optExpr, ExecPlan context) {
@@ -4754,6 +4812,12 @@ public class PlanFragmentBuilder {
 
             // other join predicates
             List<ScalarOperator> otherJoin = Utils.extractConjuncts(joinOnSplitPredicates.otherOnPredicate());
+            boolean onlyNullAwareKeyConjuncts = false;
+            if (joinType.isNullAwareLeftAntiJoin()) {
+                List<ScalarOperator> keyConditions = getNullAwareKeyConditions(eqOnPredicates);
+                onlyNullAwareKeyConjuncts = otherJoin.isEmpty() && !keyConditions.isEmpty();
+                otherJoin.addAll(keyConditions);
+            }
             List<Expr> otherJoinConjuncts = otherJoin.stream().map(e -> ScalarOperatorToExpr.buildExecExpression(e,
                             new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr())))
                     .collect(Collectors.toList());
@@ -4780,7 +4844,8 @@ public class PlanFragmentBuilder {
                         new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr()));
             }
 
-            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap);
+            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap,
+                    onlyNullAwareKeyConjuncts);
         }
 
         @NotNull

@@ -27,7 +27,6 @@
 
 #include "cache/cache_options.h"
 #include "column/column_access_path.h"
-#include "column/global_dict/types.h"
 #include "common/runtime_profile.h"
 #include "compute_env/query/file_scan_split_context.h"
 #include "compute_env/query/scan_conjuncts_manager.h"
@@ -59,6 +58,9 @@ struct HdfsScannerProfile {
     RuntimeProfile::Counter* parquet_lazy_read_count_counter = nullptr;
     RuntimeProfile::Counter* parquet_lazy_read_timer = nullptr;
     RuntimeProfile::Counter* parquet_lazy_full_trigger_count_counter = nullptr;
+    RuntimeProfile::Counter* parquet_variant_typed_only_rows_counter = nullptr;
+    RuntimeProfile::Counter* parquet_variant_fast_path_fallback_rows_counter = nullptr;
+    RuntimeProfile::Counter* parquet_variant_base_payload_rows_counter = nullptr;
     RuntimeProfile::Counter* scan_ranges_counter = nullptr;
     RuntimeProfile::Counter* scan_ranges_size = nullptr;
     RuntimeProfile::Counter* scan_ranges_pruned_by_file_stats_counter = nullptr;
@@ -113,6 +115,7 @@ struct TableSpecificData {
     std::vector<const TIcebergDeleteFile*> iceberg_delete_files;
     std::shared_ptr<TDeletionVectorDescriptor> deletion_vector_descriptor;
     std::shared_ptr<TPaimonDeletionFile> paimon_deletion_file;
+    const TPaimonGlobalIndexRequest* paimon_global_index_request = nullptr;
 };
 
 // HdfsScannerContext carries all state needed by an HdfsScanner from creation

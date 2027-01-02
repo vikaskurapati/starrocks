@@ -99,6 +99,7 @@ Status IndexedColumnReader::read_page(const IndexReadOptions& opts, const PagePo
     page_opts.codec = _compress_codec;
     page_opts.stats = opts.stats;
     page_opts.use_page_cache = opts.use_page_cache;
+    page_opts.page_cache_kind = PageCacheKind::INDEX;
     page_opts.encoding_type = _encoding_info->encoding();
     return PageIO::read_and_decompress_page(page_opts, handle, body, footer);
 }
@@ -107,7 +108,8 @@ bool IndexedColumnReader::data_page_at_or_after(const void* key, PagePointer* pa
     if (!support_value_seek() || _num_values == 0) {
         return false;
     }
-    // The same choice IndexedColumnIterator::seek_at_or_after() makes.
+    // The page IndexedColumnIterator::seek_at_or_after() reads first. When |key| is greater than every value of that
+    // page, the iterator goes on to the next page, which is not returned here.
     if (!_has_index_page) {
         *page = _sole_data_page;
         return true;
@@ -236,6 +238,11 @@ Status IndexedColumnIterator::seek_to_ordinal(ordinal_t idx) {
 
     ordinal_t offset_in_page = idx - _data_page->first_ordinal();
     RETURN_IF_ERROR(_data_page->seek(offset_in_page));
+    // The page does nothing when it is at |offset_in_page| already, but its decoder can be one value behind:
+    // BinaryPrefixPageDecoder stays at the last value that it read, where the page goes past it.
+    if (auto* decoder = _data_page->data_decoder(); decoder->current_index() != offset_in_page) {
+        RETURN_IF_ERROR(decoder->seek_to_position_in_page(offset_in_page));
+    }
     _current_ordinal = idx;
     _seeked = true;
     return Status::OK();
@@ -249,6 +256,13 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
     if (_reader->num_values() == 0) {
         return Status::NotFound("value index is empty ");
     }
+
+    // To the caller NotFound means that |key| is past the last value. A page that the storage misses says nothing about
+    // |key|: it is an I/O error.
+    const auto read_data_page = [this](const PagePointer& pp) {
+        Status st = _read_data_page(pp);
+        return st.is_not_found() ? Status::IOError(st.to_string()) : st;
+    };
 
     bool load_data_page = false;
     PagePointer data_page_pp;
@@ -270,11 +284,27 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
     }
 
     if (load_data_page) {
-        RETURN_IF_ERROR(_read_data_page(data_page_pp));
+        RETURN_IF_ERROR(read_data_page(data_page_pp));
     }
 
-    // seek inside data page
-    RETURN_IF_ERROR(_data_page->data_decoder()->seek_at_or_after_value(key, exact_match));
+    // The value index stores each page's first key. If the key falls in the gap
+    // between pages, the lower bound is the first entry of the next page.
+    auto st = _data_page->data_decoder()->seek_at_or_after_value(key, exact_match);
+    if (st.is_not_found() && _reader->_has_index_page && _value_iter.move_next()) {
+        st = read_data_page(_value_iter.current_page_pointer());
+        *exact_match = false;
+    }
+    if (!st.ok()) {
+        // A failed seek leaves the decoder where the search stopped, not at the page's position. NotFound (|key| is
+        // past the last value) is a normal miss, after which an IN list goes on with its next value: put the decoder
+        // back at the page's position and keep the page, instead of reading it again for the next seek. The pages of
+        // an indexed column have no null map, so that position is the decoder's. Any other failure drops the page.
+        if (!st.is_not_found() || !_data_page->data_decoder()->seek_to_position_in_page(_data_page->offset()).ok()) {
+            _data_page.reset();
+        }
+        _seeked = false;
+        return st;
+    }
     RETURN_IF_ERROR(_data_page->seek(_data_page->data_decoder()->current_index()));
     _current_ordinal = _data_page->first_ordinal() + _data_page->offset();
     DCHECK(_data_page->contains(_current_ordinal));

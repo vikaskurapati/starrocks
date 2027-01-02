@@ -18,9 +18,11 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
+#include "exprs/column_ref.h"
 #include "exprs/condition_expr.h"
 #include "exprs/expr_factory.h"
 #include "exprs/mock_vectorized_expr.h"
+#include "types/json_value.h"
 
 namespace starrocks {
 
@@ -82,6 +84,38 @@ TEST_F(VectorizedNullIfExprTest, nullIfArray) {
         ASSERT_TRUE(!ptr->is_null(1));
         ASSERT_TRUE(!ptr->is_null(2));
     }
+}
+
+TEST_F(VectorizedNullIfExprTest, nullIfJson) {
+    const TypeDescriptor desc(TYPE_JSON);
+    expr_node.type = desc.to_thrift();
+    auto make = [&](const std::vector<const char*>& docs) {
+        auto column = ColumnHelper::create_column(desc, true);
+        for (const char* doc : docs) {
+            if (doc == nullptr) {
+                column->append_nulls(1);
+            } else {
+                JsonValue value = JsonValue::parse(doc).value();
+                column->append_datum(Datum(&value));
+            }
+        }
+        return column;
+    };
+    std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_null_if_expr(expr_node));
+    MockExpr lhs(desc, make({"1", R"({"x": 1})", R"("a")", nullptr, R"({"y": 2})"}));
+    MockExpr rhs(desc, make({"1", R"({"x": 1})", R"("b")", "1", nullptr}));
+    expr->_children.emplace_back(&lhs);
+    expr->_children.emplace_back(&rhs);
+
+    ColumnPtr result = expr->evaluate(nullptr, nullptr);
+    ASSERT_EQ(5, result->size());
+    EXPECT_TRUE(result->is_null(0));
+    EXPECT_TRUE(result->is_null(1));
+    ASSERT_FALSE(result->is_null(2));
+    EXPECT_EQ(R"("a")", result->get(2).get_json()->to_string().value());
+    EXPECT_TRUE(result->is_null(3));
+    ASSERT_FALSE(result->is_null(4));
+    EXPECT_EQ(R"({"y": 2})", result->get(4).get_json()->to_string().value());
 }
 
 TEST_F(VectorizedNullIfExprTest, nullIfEquals) {
@@ -243,6 +277,41 @@ TEST_F(VectorizedNullIfExprTest, nullIfLeftNullRightNull) {
                 }
             }
         }
+    }
+}
+
+// With an all-null rhs NULLIF returns lhs unchanged. The result must still be a column of its own: callers wrap or
+// filter it in place, and lhs may be a column of the input chunk.
+TEST_F(VectorizedNullIfExprTest, nullIfRightAllNullDoesNotShareLhs) {
+    expr_node.type = tttype_desc[0];
+    auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
+    std::unique_ptr<Expr> expr_ptr(expr);
+    expr->set_type(TYPE_BIGINT_DESC);
+
+    ColumnRef lhs(TYPE_BIGINT_DESC, 1);
+    MockNullVectorizedExpr<TYPE_BIGINT> rhs(expr_node, 10, 20, true);
+    expr->_children.emplace_back(&lhs);
+    expr->_children.emplace_back(&rhs);
+
+    Chunk chunk;
+    auto input = Int64Column::create();
+    for (int64_t i = 0; i < 10; ++i) {
+        input->append(i);
+    }
+    chunk.append_column(std::move(input), 1);
+
+    ColumnPtr result = expr->evaluate(nullptr, &chunk);
+    ASSERT_NE(chunk.get_column_by_slot_id(1).get(), result.get());
+    ASSERT_EQ(10, result->size());
+    for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_EQ(i, result->get(i).get_int64());
+    }
+
+    result->as_mutable_raw_ptr()->resize(0);
+    const auto& kept = chunk.get_column_by_slot_id(1);
+    ASSERT_EQ(10, kept->size());
+    for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_EQ(i, kept->get(i).get_int64());
     }
 }
 

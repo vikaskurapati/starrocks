@@ -28,6 +28,11 @@
 #include "storage/tablet_schema.h"
 #include "storage_primitive/primary_key_encoding_types.h"
 
+namespace starrocks {
+class FlatJsonConfig;
+struct RewriteVectorIndexOptions;
+} // namespace starrocks
+
 namespace starrocks::lake {
 
 using CrossPublishRowSelectorPtr = std::unique_ptr<CrossPublishRowSelector>;
@@ -62,7 +67,10 @@ struct AutoIncrementPartialUpdateState {
     // but not in full tablet schema
     uint32_t id{0};
     uint32_t segment_id{0};
+    // Rows without an old row, as positions among the rows the publish iterator emitted.
     std::vector<uint32_t> rowids;
+    // Where those rows start in the segment file: not 0 when a split child reads its slice of a shared segment.
+    uint32_t physical_rowid_base{0};
     bool skip_rewrite{false};
 
     AutoIncrementPartialUpdateState() : schema(nullptr) {}
@@ -88,6 +96,19 @@ struct RowsetUpdateStateParams {
     const Tablet* tablet;
     const RssidFileInfoContainer& container;
 };
+
+// The table-level flat JSON config any segment written during this publish must carry. It is read from
+// the version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
+// silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
+// nullptr for a table that carries no config, which is what SegmentWriter reads as "use the globals".
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params);
+
+// The schema to open the segments of base rowset |rowset_id| with: the one the rowset was written with, as in a
+// scan. That is params.tablet_schema, unless rowset_to_schema maps the rowset to an older schema. Such a segment
+// must not be opened with the current schema, because the sub-columns of a STRUCT column are matched to the file
+// by position: after ADD FIELD the open fails, and after DROP FIELD a field gets the values of another one. The
+// columns to read are still taken from params.tablet_schema.
+TabletSchemaPtr base_rowset_schema(const RowsetUpdateStateParams& params, uint32_t rowset_id);
 
 class RowsetUpdateState {
 public:
@@ -122,7 +143,7 @@ public:
     // Load `segment_id`-th segment file's state. Requires prepare() called first.
     // Thread-safe for concurrent calls with DIFFERENT segment_id values.
     Status load_segment(uint32_t segment_id, const RowsetUpdateStateParams& params, int64_t base_version,
-                        bool need_resolve_conflict, bool need_lock);
+                        bool need_lock);
 
     // Handle `segment_id`-th segment file's partial update request.
     // Thread-safe for concurrent calls with DIFFERENT segment_id values,
@@ -189,29 +210,25 @@ private:
     // Load segment state
     Status _do_load_upserts(uint32_t segment_id, const RowsetUpdateStateParams& params);
 
-    Status _prepare_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params, bool need_lock);
+    Status _prepare_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params,
+                                          int64_t base_version, bool need_lock);
 
     Status _prepare_auto_increment_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params,
-                                                         bool need_lock);
+                                                         int64_t base_version, bool need_lock);
 
     // Widen the merged columns of segment |segment_id| to one value per row of the SOURCE segment, which
     // is what the rewriters demand and what a cross publish's narrowed publish iterator does not give.
     // A no-op on every tablet that was never resharded -- see the definition.
     //
 
-    // resolve conflict when publish transaction
-    Status _resolve_conflict(uint32_t segment_id, const RowsetUpdateStateParams& params, int64_t base_version);
-
-    Status _resolve_conflict_partial_update(const RowsetUpdateStateParams& params,
-                                            const std::vector<uint64_t>& new_rss_rowids,
-                                            std::vector<uint32_t>& read_column_ids, uint32_t segment_id,
-                                            size_t& total_conflicts);
-
-    Status _resolve_conflict_auto_increment(const RowsetUpdateStateParams& params,
-                                            const std::vector<uint64_t>& new_rss_rowids, uint32_t segment_id,
-                                            size_t& total_conflicts);
-
-    void _reset();
+    // Flexible partial update in row mode: merges the update file of segment |segment_id| into the current
+    // values of |value_column_ids| (already in the partial update state) through each row's column set,
+    // and writes the complete rows as a new segment described by |file_info|.
+    // |flat_json_config| is the table's own flat JSON config, as for the other rewrites.
+    Status _rewrite_flexible_segment(uint32_t segment_id, const RowsetUpdateStateParams& params, const FileInfo& src,
+                                     const std::shared_ptr<FlatJsonConfig>& flat_json_config,
+                                     const std::vector<ColumnId>& value_column_ids,
+                                     RewriteVectorIndexOptions vector_index_opts, SegmentFileInfo* file_info);
 
     // one for each segment file
     // Built once per rowset by prepare(); nullptr unless this is a SPLIT child cross-publishing a
@@ -223,9 +240,6 @@ private:
     MutableColumns _deletes;
     std::atomic<size_t> _memory_usage{0};
     int64_t _tablet_id = 0;
-    // Because we can load partial segments when preload, so need vector to track their version.
-    std::vector<int64_t> _base_versions;
-    int64_t _schema_version = 0;
 
     // TODO: dump to disk if memory usage is too large
     std::vector<PartialUpdateState> _partial_update_states;

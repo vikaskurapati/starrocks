@@ -755,7 +755,7 @@ StatusOr<int> TabletParallelCompactionManager::create_parallel_tasks(
     // and again in step 3 if the limiter has fewer tokens free than that plan needs.
     auto plan_subtask_groups = [&](int32_t width) -> StatusOr<std::vector<SubtaskGroup>> {
         auto groups = is_unshare ? _create_unshare_subtask_groups(tablet_id, all_rowsets, width, max_bytes)
-                                 : _create_subtask_groups(tablet_id, all_rowsets, width, max_bytes);
+                                 : _create_subtask_groups(tablet_id, all_rowsets, width, max_bytes, is_pk_table);
         if (is_unshare && !groups.empty()) {
             RETURN_IF_ERROR(_validate_unshare_group_coverage(all_rowsets, groups));
         }
@@ -796,7 +796,7 @@ StatusOr<int> TabletParallelCompactionManager::create_parallel_tasks(
                      create_and_register_tablet_state(tablet_id, txn_id, version, max_parallel, max_bytes, is_unshare,
                                                       std::move(callback), release_token));
     state_ptr->is_base_compaction = is_base_compaction;
-    state_ptr->unshare_rewrites_index = is_unshare && !tablet.get_schema()->has_separate_sort_key();
+    state_ptr->unshare_rewrites_index = is_unshare && is_pk_table && !tablet.get_schema()->has_separate_sort_key();
     {
         // Carry over the queue wait of the caller's context, which is about to be destroyed.
         std::lock_guard<std::mutex> lock(state_ptr->mutex);
@@ -1888,6 +1888,7 @@ void TabletParallelCompactionManager::execute_subtask(int64_t tablet_id, int64_t
     auto context = CompactionTaskContext::create_for_subtask(txn_id, tablet_id, version, force_base_compaction,
                                                              true /* skip_write_txnlog */, state->callback, subtask_id,
                                                              state->is_unshare);
+    context->enable_tablet_write_log = state->callback != nullptr && state->callback->enable_tablet_write_log();
 
     auto start_time = ::time(nullptr);
     auto start_time_ns = MonotonicNanos();
@@ -2273,7 +2274,8 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_split_large_rowset(c
 }
 
 std::vector<SubtaskGroup> TabletParallelCompactionManager::_group_small_rowsets(std::vector<RowsetPtr> rowsets,
-                                                                                int64_t target_bytes_per_subtask) {
+                                                                                int64_t target_bytes_per_subtask,
+                                                                                bool is_pk_table) {
     std::vector<SubtaskGroup> groups;
 
     if (rowsets.empty()) {
@@ -2287,9 +2289,16 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_group_small_rowsets(
     for (auto& rowset : rowsets) {
         int64_t rowset_bytes = rowset->data_size();
 
-        // If adding this rowset would exceed the target and current group has content,
+        // A large rowset that is split on its own, or skipped for lack of slots, leaves a gap between the small
+        // rowsets around it. Publish of a non-PK table rejects a compaction whose inputs are not adjacent in the
+        // tablet metadata, so a group must not cross such a gap.
+        bool has_gap = !is_pk_table && !current_group.rowsets.empty() &&
+                       rowset->index() != current_group.rowsets.back()->index() + 1;
+
+        // If adding this rowset would cross a gap or exceed the target and current group has content,
         // start a new group
-        if (!current_group.rowsets.empty() && current_group.total_bytes + rowset_bytes > target_bytes_per_subtask) {
+        if (!current_group.rowsets.empty() &&
+            (has_gap || current_group.total_bytes + rowset_bytes > target_bytes_per_subtask)) {
             // Only add groups with at least 1 rowset that needs compaction
             if (!current_group.rowsets.empty()) {
                 groups.push_back(std::move(current_group));
@@ -2314,6 +2323,12 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_group_small_rowsets(
 std::vector<SubtaskGroup> TabletParallelCompactionManager::_create_unshare_subtask_groups(
         int64_t tablet_id, const std::vector<RowsetPtr>& rowsets, int32_t max_parallel, int64_t max_bytes_per_subtask) {
     if (rowsets.empty() || max_parallel <= 1 || max_bytes_per_subtask <= 0) {
+        return {};
+    }
+    // A subtask reads with the newest schema of its own inputs. Without the rowset of a delete predicate among them, that
+    // schema may lack a column the predicate names.
+    if (std::any_of(rowsets.begin(), rowsets.end(),
+                    [](const RowsetPtr& rowset) { return rowset->metadata().has_delete_predicate(); })) {
         return {};
     }
 
@@ -2492,7 +2507,8 @@ Status TabletParallelCompactionManager::_validate_unshare_group_coverage(const s
 std::vector<SubtaskGroup> TabletParallelCompactionManager::_create_subtask_groups(int64_t tablet_id,
                                                                                   std::vector<RowsetPtr> rowsets,
                                                                                   int32_t max_parallel,
-                                                                                  int64_t max_bytes_per_subtask) {
+                                                                                  int64_t max_bytes_per_subtask,
+                                                                                  bool is_pk_table) {
     // Perform validation checks similar to split_rowsets_into_groups
     RowsetStats stats = _calculate_rowset_stats(rowsets);
 
@@ -2588,7 +2604,7 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_create_subtask_group
 
     // Group small rowsets into the remaining parallel slots
     if (remaining_parallel > 0 && !small_rowsets.empty()) {
-        auto small_groups = _group_small_rowsets(std::move(small_rowsets), max_bytes_per_subtask);
+        auto small_groups = _group_small_rowsets(std::move(small_rowsets), max_bytes_per_subtask, is_pk_table);
         for (auto& g : small_groups) {
             if (remaining_parallel <= 0) {
                 VLOG(1) << "Skipping remaining small rowset groups - no remaining parallel slots";
@@ -2970,6 +2986,7 @@ void TabletParallelCompactionManager::execute_subtask_segment_range(int64_t tabl
     auto context = CompactionTaskContext::create_for_subtask(txn_id, tablet_id, version, force_base_compaction,
                                                              true /* skip_write_txnlog */, state->callback, subtask_id,
                                                              state->is_unshare);
+    context->enable_tablet_write_log = state->callback != nullptr && state->callback->enable_tablet_write_log();
 
     auto start_time = ::time(nullptr);
     auto start_time_ns = MonotonicNanos();
@@ -3545,6 +3562,7 @@ void TabletParallelCompactionManager::execute_subtask_range_split(
     auto context = CompactionTaskContext::create_for_subtask(txn_id, tablet_id, version, force_base_compaction,
                                                              true /* skip_write_txnlog */, state->callback, subtask_id,
                                                              state->is_unshare);
+    context->enable_tablet_write_log = state->callback != nullptr && state->callback->enable_tablet_write_log();
 
     auto start_time = ::time(nullptr);
     auto start_time_ns = MonotonicNanos();

@@ -17,15 +17,21 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <vector>
 
 #include "base/string/slice.h"
+#include "base/types/int128.h"
 #include "butil/time.h"
 #include "column/array_column.h"
+#include "column/chunk.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"
 #include "column/fixed_length_column.h"
+#include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
 #include "column/struct_column.h"
@@ -33,12 +39,16 @@
 #include "column/variant_encoder.h"
 #include "column/variant_path_parser.h"
 #include "column/vectorized_fwd.h"
+#include "common/object_pool.h"
+#include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
+#include "types/constexpr.h"
 #include "types/date_value.h"
 #include "types/datetime_value.h"
 #include "types/datum.h"
@@ -681,6 +691,87 @@ TEST_F(VectorizedCastExprTest, intCastString) {
         // error cast
         ASSERT_EQ(nullptr, Int64Column::dynamic_pointer_cast(ptr));
     }
+}
+
+// Casts `values` to VARCHAR through a ColumnRef, so each row can hold a different value.
+template <LogicalType LT>
+static void check_int_cast_to_string(const std::vector<RunTimeCppType<LT>>& values) {
+    ObjectPool pool;
+    TypeDescriptor from(LT);
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+
+    auto input = RunTimeColumnType<LT>::create();
+    for (auto v : values) {
+        input->append(v);
+    }
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_TRUE(result.value()->is_binary());
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ(values.size(), binary->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        if constexpr (LT == TYPE_LARGEINT) {
+            ASSERT_EQ(int128_to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        } else {
+            // std::to_string promotes int8_t/uint8_t to int, so it prints them as numbers.
+            ASSERT_EQ(std::to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        }
+    }
+    // The bytes reserved for the longest values are given back when the values are short.
+    const auto& bytes = const_cast<BinaryColumn*>(binary)->get_bytes();
+    ASSERT_LE(bytes.capacity(), bytes.size() + bytes.size() / 2);
+}
+
+template <LogicalType LT>
+static void check_int_cast_to_string_extremes() {
+    using T = RunTimeCppType<LT>;
+    constexpr T lo = std::numeric_limits<T>::min();
+    constexpr T hi = std::numeric_limits<T>::max();
+    // Mixed lengths in one column, including the longest value at both ends.
+    check_int_cast_to_string<LT>({lo, 0, hi, static_cast<T>(-1), static_cast<T>(7), lo, hi});
+    // Every row at the longest length fills the bytes reserved for the column exactly.
+    check_int_cast_to_string<LT>(std::vector<T>(4096, lo));
+    // Every row far shorter than the longest length.
+    check_int_cast_to_string<LT>(std::vector<T>(4096, 0));
+    check_int_cast_to_string<LT>({});
+}
+
+TEST_F(VectorizedCastExprTest, intCastStringExtremes) {
+    check_int_cast_to_string<TYPE_BOOLEAN>({0, 1, 1, 0});
+    check_int_cast_to_string_extremes<TYPE_TINYINT>();
+    check_int_cast_to_string_extremes<TYPE_SMALLINT>();
+    check_int_cast_to_string_extremes<TYPE_INT>();
+    check_int_cast_to_string_extremes<TYPE_BIGINT>();
+    check_int_cast_to_string_extremes<TYPE_LARGEINT>();
+
+    // LARGEINT formats values in the int64 range and wider ones differently: check both sides of
+    // that boundary, against literals as well as int128_to_string.
+    constexpr int128_t i64_min = std::numeric_limits<int64_t>::min();
+    constexpr int128_t i64_max = std::numeric_limits<int64_t>::max();
+    check_int_cast_to_string<TYPE_LARGEINT>({i64_min - 1, i64_min, i64_min + 1, i64_max - 1, i64_max, i64_max + 1});
+
+    ObjectPool pool;
+    TypeDescriptor from(TYPE_LARGEINT);
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+    auto input = Int128Column::create();
+    input->append(MIN_INT128);
+    input->append(MAX_INT128);
+    input->append(i64_max + 1);
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ("-170141183460469231731687303715884105728", binary->get_slice(0).to_string());
+    ASSERT_EQ("170141183460469231731687303715884105727", binary->get_slice(1).to_string());
+    ASSERT_EQ("9223372036854775808", binary->get_slice(2).to_string());
 }
 
 TEST_F(VectorizedCastExprTest, bigintCastCharTruncate) {
@@ -1751,6 +1842,30 @@ TEST_F(VectorizedCastExprTest, BigIntCastToInt2) {
     }
 }
 
+// The conversion goes through __wrap___floattidf, which the linker must pull out of the Types archive.
+TEST_F(VectorizedCastExprTest, largeintCastToDouble) {
+    const __int128 wide = static_cast<__int128>(1) << 100;
+    const std::vector<std::pair<__int128, double>> cases = {
+            {0, 0.0}, {10, 10.0}, {-10, -10.0}, {wide, 0x1p100}, {-wide, -0x1p100}};
+    for (const auto& [input, expected] : cases) {
+        expr_node.child_type = TPrimitiveType::LARGEINT;
+        expr_node.type = gen_type_desc(TPrimitiveType::DOUBLE);
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+
+        expr_node.type = gen_type_desc(expr_node.child_type);
+        MockVectorizedExpr<TYPE_LARGEINT> col1(expr_node, 10, input);
+        expr->_children.push_back(&col1);
+
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        auto v = DoubleColumn::dynamic_pointer_cast(ptr);
+        ASSERT_NE(nullptr, v);
+        ASSERT_EQ(10, v->size());
+        for (int j = 0; j < v->size(); ++j) {
+            ASSERT_EQ(expected, v->immutable_data()[j]);
+        }
+    }
+}
+
 TEST_F(VectorizedCastExprTest, IntCastToBigInt3) {
     expr_node.child_type = TPrimitiveType::INT;
     expr_node.type = gen_type_desc(TPrimitiveType::BIGINT);
@@ -1957,6 +2072,62 @@ TEST_F(VectorizedCastExprTest, bigintToTime) {
     }
 }
 
+// Casts each value to TIME, one by one: the seconds, or nullopt for NULL.
+template <LogicalType FromType>
+static std::vector<std::optional<double>> cast_to_time(TExprNode expr_node, TPrimitiveType::type from_type,
+                                                       const std::vector<RunTimeCppType<FromType>>& values) {
+    expr_node.child_type = from_type;
+    expr_node.type = gen_type_desc(TPrimitiveType::TIME);
+    std::vector<std::optional<double>> result;
+    for (const auto& value : values) {
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        MockVectorizedExpr<FromType> col(expr_node, 1, value);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ColumnViewer<TYPE_TIME> viewer(ptr);
+        if (viewer.is_null(0)) {
+            result.emplace_back(std::nullopt);
+        } else {
+            result.emplace_back(viewer.value(0));
+        }
+        expr->_children.clear();
+    }
+    return result;
+}
+
+TEST_F(VectorizedCastExprTest, negativeBigintToTime) {
+    // -21:21:02, -00:00:10, and -00:00:60, whose seconds are not valid
+    auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {-212102, -10, -60});
+    std::vector<std::optional<double>> expected{-76862, -10, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, doubleToTime) {
+    // A fraction of a second is dropped. A NaN, an infinity or a number out of the range of int64_t is not a time.
+    auto result = cast_to_time<TYPE_DOUBLE>(
+            expr_node, TPrimitiveType::DOUBLE,
+            {212102.9, -212102.9, std::nan(""), std::numeric_limits<double>::infinity(), 1e30, -1e30});
+    std::vector<std::optional<double>> expected{76862, -76862, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, largeintToTime) {
+    // Out of the range of int64_t: not a time
+    auto result = cast_to_time<TYPE_LARGEINT>(expr_node, TPrimitiveType::LARGEINT,
+                                              {int128_t(-212102), int128_t(1) << 100, -(int128_t(1) << 100)});
+    std::vector<std::optional<double>> expected{-76862, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeRoundTrip) {
+    // TIME -> BIGINT -> TIME keeps a negative time
+    for (double time : {-76862.0, -10.0, -3020399.0}) {
+        auto literal = timestamp::time_to_literal(time);
+        auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {static_cast<int64_t>(literal)});
+        ASSERT_EQ(std::optional<double>(time), result[0]) << time;
+    }
+}
+
 TEST_F(VectorizedCastExprTest, dateToTime) {
     expr_node.child_type = TPrimitiveType::DATE;
     expr_node.type = gen_type_desc(TPrimitiveType::TIME);
@@ -2018,6 +2189,28 @@ TEST_F(VectorizedCastExprTest, timeToInt) {
 
         ASSERT_EQ(212102, d->immutable_data()[0]);
         ASSERT_EQ(212102, d->immutable_data()[1]);
+    }
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeToInt) {
+    expr_node.child_type = TPrimitiveType::TIME;
+    expr_node.type = gen_type_desc(TPrimitiveType::INT);
+
+    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+    expr_node.type = gen_type_desc(expr_node.child_type);
+    // -21:21:02
+    MockVectorizedExpr<TYPE_TIME> col1(expr_node, 2, -76862);
+    expr->_children.push_back(&col1);
+
+    {
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+
+        // right cast
+        auto d = ColumnHelper::cast_to<TYPE_INT>(ptr);
+        ASSERT_EQ(2, d->size());
+
+        ASSERT_EQ(-212102, d->immutable_data()[0]);
+        ASSERT_EQ(-212102, d->immutable_data()[1]);
     }
 }
 
@@ -2351,6 +2544,28 @@ static ColumnPtr cast_string_to_array_ptr(TExprNode& cast_expr, LogicalType elem
     return expr->evaluate(nullptr, nullptr);
 }
 
+// An explicit cast checks the DECIMAL elements it parses from a string against their precision
+TEST_F(VectorizedCastExprTest, string_to_decimal_array_past_precision) {
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 2;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    TTypeDesc type_desc =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
+
+    EXPECT_EQ("[9999,999]", cast_string_to_array(cast_expr, type_desc, "[9999,999]"));
+    cast_expr.__set_cast_decimal_check_precision(true);
+    EXPECT_EQ("[NULL,999]", cast_string_to_array(cast_expr, type_desc, "[9999,999]"));
+
+    // An element past the range of DECIMAL32
+    cast_expr.__set_cast_decimal_check_precision(false);
+    EXPECT_EQ("[NULL,999]", cast_string_to_array(cast_expr, type_desc, "[99999999999,999]"));
+    cast_expr.__set_cast_keep_decimal_overflow(true);
+    EXPECT_EQ("[1000000000,999,NULL]", cast_string_to_array(cast_expr, type_desc, "[99999999999,999,a]"));
+}
+
 TEST_F(VectorizedCastExprTest, string_to_array) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
@@ -2518,8 +2733,8 @@ TEST_F(VectorizedCastExprTest, json_to_array) {
     EXPECT_EQ("[1,2,3]", cast_json_to_array(cast_expr, TYPE_INT, "[1,2,3]"));
     EXPECT_EQ("[1,2,3]", cast_json_to_array(cast_expr, TYPE_INT, "[1,   2,  3]"));
     EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, "[]"));
-    EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, ""));
-    EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, "a"));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_INT, ""));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_INT, "a"));
     EXPECT_EQ("[NULL,NULL]", cast_json_to_array(cast_expr, TYPE_INT, "[\"a\",\"b\"]"));
 
     EXPECT_EQ("[1.1,2.2,3.3]", cast_json_to_array(cast_expr, TYPE_DOUBLE, "[1.1,2.2,3.3]"));
@@ -2531,7 +2746,7 @@ TEST_F(VectorizedCastExprTest, json_to_array) {
 
     EXPECT_EQ(R"([{"a": 1},{"a": 2}])", cast_json_to_array(cast_expr, TYPE_JSON, R"([{"a": 1}, {"a": 2}])"));
     EXPECT_EQ(R"([null,{"a": 2}])", cast_json_to_array(cast_expr, TYPE_JSON, R"( [null, {"a": 2}] )"));
-    EXPECT_EQ(R"([])", cast_json_to_array(cast_expr, TYPE_JSON, R"( {"a": 1} )"));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_JSON, R"( {"a": 1} )"));
 }
 
 static ColumnPtr cast_json_to_array_ptr(TExprNode& cast_expr, LogicalType element_type, const ColumnPtr& src) {
@@ -2682,8 +2897,8 @@ TEST_F(VectorizedCastExprTest, json_to_struct) {
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT, TYPE_INT}, {"col1", "col2", "col3"}, "[1,   2,  3]"));
     EXPECT_EQ("{col1:NULL,col2:NULL,col3:NULL}",
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT, TYPE_INT}, {"col1", "col2", "col3"}, "[]"));
-    EXPECT_EQ("{col1:NULL}", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, ""));
-    EXPECT_EQ("{col1:NULL}", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, "a"));
+    EXPECT_EQ("NULL", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, ""));
+    EXPECT_EQ("NULL", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, "a"));
     EXPECT_EQ("{col1:NULL,col2:NULL}",
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT}, {"col1", "col2"}, R"(["a","b"])"));
 
@@ -2784,7 +2999,8 @@ static ColumnPtr cast_to_variant(const TypeDescriptor& from_type, const ColumnPt
 }
 
 static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPtr& column,
-                                   bool allow_throw_exception = false) {
+                                   bool allow_throw_exception = false, bool check_decimal_precision = false,
+                                   bool keep_decimal_overflow = false) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
     cast_expr.node_type = TExprNodeType::CAST_EXPR;
@@ -2794,6 +3010,12 @@ static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPt
     cast_expr.child_type = to_thrift(TYPE_VARIANT);
     cast_expr.type = to_type_desc;
     cast_expr.__set_child_type_desc(TypeDescriptor(TYPE_VARIANT).to_thrift());
+    if (check_decimal_precision) {
+        cast_expr.__set_cast_decimal_check_precision(true);
+    }
+    if (keep_decimal_overflow) {
+        cast_expr.__set_cast_keep_decimal_overflow(true);
+    }
 
     ObjectPool pool;
     std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr, allow_throw_exception));
@@ -2835,6 +3057,97 @@ static VariantRowValue make_variant_row_from_json(const std::string& json_text) 
     auto encoded = VariantEncoder::encode_json_to_variant(json.value());
     CHECK(encoded.ok()) << encoded.status().to_string();
     return encoded.value();
+}
+
+// A cast may produce a SQL NULL even when its input has no SQL NULL bitmap.
+// Exercise the same values with all input wrappers; collection contents must not
+// decide whether the row-level bitmap is retained.
+TEST_F(VectorizedCastExprTest, complex_cast_preserves_generated_row_nulls) {
+    const std::vector<JsonValue> values = {JsonValue::parse(R"({"a":1})").value(),
+                                           JsonValue::parse("[1,2]").value(),
+                                           JsonValue::from_int(7),
+                                           JsonValue::parse("[]").value(),
+                                           JsonValue::parse("{}").value(),
+                                           JsonValue::parse(R"({"b":7})").value(),
+                                           JsonValue::parse(R"({"a":null})").value(),
+                                           JsonValue::parse("[null]").value(),
+                                           JsonValue::from_null(),
+                                           JsonValue::from_bool(true),
+                                           JsonValue::from_string("text")};
+    const std::vector<std::string> array_expected = {"NULL", "[1,2]",  "NULL", "[]",   "NULL", "NULL",
+                                                     "NULL", "[NULL]", "NULL", "NULL", "NULL"};
+    const std::vector<std::string> json_struct_expected = {"{a:1}",    "{a:1}",    "NULL",     "{a:NULL}",
+                                                           "{a:NULL}", "{a:NULL}", "{a:NULL}", "{a:NULL}",
+                                                           "NULL",     "NULL",     "NULL"};
+    const std::vector<std::string> variant_struct_expected = {
+            "{a:1}", "NULL", "NULL", "NULL", "{a:NULL}", "{a:NULL}", "{a:NULL}", "NULL", "NULL", "NULL", "NULL"};
+
+    for (bool variant : {false, true}) {
+        for (bool array : {false, true}) {
+            const auto& expected = array ? array_expected : (variant ? variant_struct_expected : json_struct_expected);
+            for (bool nullable : {false, true}) {
+                for (bool constant : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << "variant=" << variant << ", array=" << array
+                                                      << ", nullable=" << nullable << ", constant=" << constant);
+                    const size_t batches = constant ? values.size() : 1;
+                    for (size_t batch = 0; batch < batches; ++batch) {
+                        MutableColumnPtr data = variant ? MutableColumnPtr(VariantColumn::create())
+                                                        : MutableColumnPtr(JsonColumn::create());
+                        const size_t rows = constant ? 1 : values.size();
+                        for (size_t row = 0; row < rows; ++row) {
+                            const auto& value = values[constant ? batch : row];
+                            if (variant) {
+                                auto encoded = VariantEncoder::encode_json_to_variant(value);
+                                ASSERT_TRUE(encoded.ok());
+                                down_cast<VariantColumn*>(data.get())->append(encoded.value());
+                            } else {
+                                down_cast<JsonColumn*>(data.get())->append(value);
+                            }
+                        }
+                        if (nullable) {
+                            data = NullableColumn::create(std::move(data), NullColumn::create(rows, DATUM_NOT_NULL));
+                            if (!constant) {
+                                data->append_nulls(1);
+                            }
+                        }
+                        ColumnPtr input = std::move(data);
+                        if (constant) {
+                            input = ConstColumn::create(std::move(input), 3);
+                        }
+
+                        TExprNode node;
+                        node.__set_node_type(TExprNodeType::CAST_EXPR);
+                        node.__set_opcode(TExprOpcode::CAST);
+                        node.__set_num_children(1);
+                        node.__set_child_type(variant ? TPrimitiveType::VARIANT : TPrimitiveType::JSON);
+                        node.__set_type(array ? gen_array_type_desc(TPrimitiveType::INT)
+                                              : gen_struct_type_desc({TPrimitiveType::INT}, {"a"}));
+                        ObjectPool pool;
+                        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, node));
+                        ASSERT_NE(nullptr, expr);
+                        MockExpr child(TypeDescriptor(variant ? TYPE_VARIANT : TYPE_JSON), input);
+                        expr->add_child(&child);
+                        auto result = expr->evaluate_checked(nullptr, nullptr);
+                        ASSERT_TRUE(result.ok()) << result.status();
+                        ASSERT_EQ(input->size(), result.value()->size());
+                        ASSERT_EQ(constant, result.value()->is_constant());
+                        const Column* output = result.value().get();
+                        if (constant) {
+                            output = down_cast<const ConstColumn*>(output)->data_column().get();
+                        }
+                        for (size_t row = 0; row < rows; ++row) {
+                            const auto& want = expected[constant ? batch : row];
+                            EXPECT_EQ(want, output->debug_item(row));
+                            EXPECT_EQ(want == "NULL", output->is_null(row));
+                        }
+                        if (nullable && !constant) {
+                            EXPECT_TRUE(output->is_null(rows));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 static StatusOr<std::string> variant_json_at(const ColumnPtr& result, size_t row_num) {
@@ -3054,6 +3367,129 @@ TEST_F(VectorizedCastExprTest, struct_to_struct_same_order) {
     EXPECT_EQ(indices[1], 1);
 }
 
+// Evaluates a cast under sql_mode ERROR_IF_OVERFLOW
+static StatusOr<ColumnPtr> evaluate_with_error_if_overflow(Expr* expr) {
+    TQueryOptions query_options;
+    query_options.__set_overflow_mode(TOverflowMode::REPORT_ERROR);
+    RuntimeState state(TUniqueId(), query_options, TQueryGlobals(), nullptr);
+    ExprContext context(expr);
+    RETURN_IF_ERROR(context.prepare(&state));
+    CHECK(context.error_if_overflow());
+    return expr->evaluate_checked(&context, nullptr);
+}
+
+static ColumnPtr make_nullable_column(MutableColumnPtr data, const std::vector<uint8_t>& is_null) {
+    auto nulls = NullColumn::create();
+    for (auto n : is_null) {
+        nulls->get_data().push_back(n);
+    }
+    auto column = NullableColumn::create(std::move(data), std::move(nulls));
+    column->update_has_null();
+    return column;
+}
+
+// A cast that leaves overflows to the sink does so under ERROR_IF_OVERFLOW too, as a CASE may not select the value. A
+// string that is not a number is an error of the cast in this mode, so the sink gets a value to report as well.
+TEST_F(VectorizedCastExprTest, cast_keeps_decimal_overflow_under_error_if_overflow) {
+    TExprNode parent;
+    parent.__set_cast_keep_decimal_overflow(true);
+    ObjectPool pool;
+    auto expr = VectorizedCastExprFactory::create_cast_expr(
+            &pool, TYPE_VARCHAR_DESC, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2), false,
+            /*cast_by_name=*/false, &parent);
+    ASSERT_TRUE(expr.ok()) << expr.status();
+    pool.add(expr.value());
+    auto data = BinaryColumn::create();
+    for (const char* value : {"45447405.68", "-1e30", "abc", "", "123456.78"}) {
+        data->append(Slice(value));
+    }
+    MockExpr child(TYPE_VARCHAR_DESC, make_nullable_column(std::move(data), {0, 0, 0, 1, 0}));
+    expr.value()->add_child(&child);
+
+    StatusOr<ColumnPtr> result;
+    ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(expr.value()));
+    ASSERT_TRUE(result.ok()) << result.status();
+    const std::vector<std::string> expected = {"10000000.00", "-10000000.00", "10000000.00", "NULL", "123456.78"};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], result.value()->debug_item(i)) << "row " << i;
+    }
+}
+
+// An explicit cast raises the overflow error for a value past the precision under ERROR_IF_OVERFLOW, not for one
+// under a NULL row
+TEST_F(VectorizedCastExprTest, explicit_decimal_cast_past_precision_under_error_if_overflow) {
+    TypeDescriptor decimal3 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0);
+    TExprNode parent;
+    parent.__set_cast_decimal_check_precision(true);
+    auto make_expr = [&](ObjectPool* pool, MockExpr* child) {
+        auto expr = VectorizedCastExprFactory::create_cast_expr(pool, TYPE_INT_DESC, decimal3, false,
+                                                                /*cast_by_name=*/false, &parent);
+        CHECK(expr.ok()) << expr.status();
+        pool->add(expr.value());
+        expr.value()->add_child(child);
+        return expr.value();
+    };
+    {
+        auto data = Int32Column::create();
+        data->append(9999);
+        MockExpr child(TYPE_INT_DESC, std::move(data));
+        ObjectPool pool;
+        EXPECT_THROW((void)evaluate_with_error_if_overflow(make_expr(&pool, &child)), std::overflow_error);
+    }
+    {
+        auto data = Int32Column::create();
+        data->append(9999);
+        data->append(999);
+        MockExpr child(TYPE_INT_DESC, make_nullable_column(std::move(data), {1, 0}));
+        ObjectPool pool;
+        StatusOr<ColumnPtr> result;
+        ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(make_expr(&pool, &child)));
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_TRUE(result.value()->is_null(0));
+        EXPECT_EQ(999, result.value()->get(1).get_int32());
+    }
+}
+
+// The field of a NULL struct row holds a value the field cast would reject: it is not part of the result, so it
+// raises no error
+TEST_F(VectorizedCastExprTest, struct_field_cast_ignores_null_struct_rows_under_error_if_overflow) {
+    TypeDescriptor from_type = TypeDescriptor::create_struct_type({"a"}, {TYPE_INT_DESC});
+    TypeDescriptor to_type =
+            TypeDescriptor::create_struct_type({"a"}, {TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)});
+    auto make_input = [&](const std::vector<uint8_t>& is_null) {
+        auto data = ColumnHelper::create_column(from_type, false);
+        data->append_datum(Datum(DatumStruct{Datum(int32_t(9999))}));
+        data->append_datum(Datum(DatumStruct{Datum(int32_t(999))}));
+        return make_nullable_column(std::move(data), is_null);
+    };
+    TExprNode parent;
+    parent.__set_cast_decimal_check_precision(true);
+    auto make_expr = [&](ObjectPool* pool, MockExpr* child) {
+        auto expr = VectorizedCastExprFactory::create_cast_expr(pool, from_type, to_type, false,
+                                                                /*cast_by_name=*/false, &parent);
+        CHECK(expr.ok()) << expr.status();
+        pool->add(expr.value());
+        expr.value()->add_child(child);
+        return expr.value();
+    };
+    {
+        MockExpr child(from_type, make_input({1, 0}));
+        ObjectPool pool;
+        StatusOr<ColumnPtr> result;
+        ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(make_expr(&pool, &child)));
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_TRUE(result.value()->is_null(0));
+        const auto fields = result.value()->get(1).get_struct();
+        ASSERT_EQ(1, fields.size());
+        EXPECT_EQ(999, fields[0].get_int32());
+    }
+    {
+        MockExpr child(from_type, make_input({0, 0}));
+        ObjectPool pool;
+        EXPECT_THROW((void)evaluate_with_error_if_overflow(make_expr(&pool, &child)), std::overflow_error);
+    }
+}
+
 TEST_F(VectorizedCastExprTest, const_struct_to_struct_keeps_row_count) {
     constexpr size_t kInputSize = 3;
     TypeDescriptor from_type =
@@ -3244,6 +3680,55 @@ TEST_F(VectorizedCastExprTest, variant_string_cast_constants_and_nullable_rows) 
     auto variants = cast_to_variant(TYPE_VARCHAR_DESC, NullableColumn::create(std::move(strings), std::move(nulls)));
     auto result = cast_from_variant(gen_type_desc(TPrimitiveType::TINYINT), variants);
     ASSERT_EQ("[35, NULL, NULL, NULL, 0]", result->debug_string());
+}
+
+TEST_F(VectorizedCastExprTest, variant_to_decimal_keeps_overflow) {
+    const TTypeDesc type_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2).to_thrift();
+    // Unlike make_variant_row_from_json(), which makes a string of a scalar
+    const auto make_variant = [](const std::string& json_text) {
+        auto json = JsonValue::parse_json_text(json_text);
+        CHECK(json.ok()) << json.status();
+        auto encoded = VariantEncoder::encode_json_to_variant(json.value());
+        CHECK(encoded.ok()) << encoded.status();
+        return encoded.value();
+    };
+    auto variants = VariantColumn::create();
+    // The cast of a string in a VARIANT gives NULL past the declared precision too. A JSON null and a string that is not
+    // a number do not overflow.
+    for (const char* json : {"45447405", "-45447405.68", "1e30", "\"45447405.68\"", "\"-1e30\"", "\"123456.78\"",
+                             "123456.78", "123456", "null", "\"abc\"", "\"true\""}) {
+        variants->append(make_variant(json));
+    }
+    const VariantRowValue number = make_variant("45447405");
+    ASSERT_NE(VariantType::STRING, number.get_value().type());
+    const ColumnPtr column = std::move(variants);
+    const std::vector<std::string> expected = {"10000000.00",  "-10000000.00", "10000000.00", "10000000.00",
+                                               "-10000000.00", "123456.78",    "123456.78",   "123456.00",
+                                               "NULL",         "NULL",         "NULL"};
+    ColumnPtr result = cast_from_variant(type_desc, column, false, false, true);
+    ASSERT_EQ(expected.size(), result->size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], result->debug_item(i)) << "row " << i;
+    }
+
+    result = cast_from_variant(type_desc, column);
+    for (size_t i : {0, 1, 2, 3, 4, 8, 9, 10}) {
+        EXPECT_TRUE(result->is_null(i)) << "row " << i;
+    }
+
+    result = cast_from_variant(type_desc, make_const_variant_column_from_json("45447405.68", 3), false, false, true);
+    ASSERT_EQ(3, result->size());
+    EXPECT_EQ("CONST: 10000000.00", result->debug_item(2));
+}
+
+// An explicit cast checks the DECIMAL elements it reads from a VARIANT against their precision
+TEST_F(VectorizedCastExprTest, variant_to_decimal_array_past_precision) {
+    constexpr size_t kInputSize = 2;
+    TTypeDesc type_desc =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
+    auto variants = make_const_variant_column_from_json(R"([9999,999])", kInputSize);
+    assert_const_or_expanded_result(cast_from_variant(type_desc, variants), kInputSize, "[9999,999]");
+    assert_const_or_expanded_result(cast_from_variant(type_desc, variants, false, true), kInputSize, "[NULL,999]");
 }
 
 TEST_F(VectorizedCastExprTest, variant_string_cast_in_array) {
@@ -3573,6 +4058,55 @@ TEST_F(VectorizedCastExprTest, variant_cast_shredded_rows_to_struct) {
 }
 
 // In throw mode a field value that cannot be cast fails the struct cast with the generic cast's error.
+// Rebuilt (shredded) rows are released after their selected fields are copied out. Their nested struct and array
+// fields must still be read with the metadata of the owned field value, not with the rebuilt row's empty
+// placeholder metadata.
+TEST_F(VectorizedCastExprTest, variant_cast_shredded_rebuilt_rows_resolve_nested_fields) {
+    const std::string big(64 * 1024, 'x');
+    const std::vector<std::string> remains = {
+            R"({"b":{"x":1},"arr":[{"y":7}],"big":")" + big + R"("})",
+            R"({"b":{"x":2},"arr":[{"y":8}]})",
+            R"({"b":{"x":3},"arr":[{"y":9}]})",
+    };
+    auto metadata = BinaryColumn::create();
+    auto remain = BinaryColumn::create();
+    for (const auto& json : remains) {
+        VariantRowValue row = make_variant_row_from_json(json);
+        auto row_metadata = row.get_metadata().raw();
+        auto row_value = row.get_value().raw();
+        metadata->append(Slice(row_metadata.data(), row_metadata.size()));
+        remain->append(Slice(row_value.data(), row_value.size()));
+    }
+    auto typed_a = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    typed_a->append_datum(Datum(int64_t(10)));
+    typed_a->append_nulls(1);
+    typed_a->append_datum(Datum(int64_t(30)));
+    MutableColumns typed;
+    typed.emplace_back(std::move(typed_a));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata), std::move(remain));
+
+    // Rows 0 and 2 must be rebuilt; row 1 can be viewed in place.
+    VariantRowRef ref;
+    ASSERT_FALSE(variants->try_get_row_ref(0, &ref));
+    ASSERT_TRUE(variants->try_get_row_ref(1, &ref));
+    ASSERT_FALSE(variants->try_get_row_ref(2, &ref));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor type = TypeDescriptor::create_struct_type(
+            {"a", "b", "arr"},
+            {TYPE_BIGINT_DESC, TypeDescriptor::create_struct_type({"x"}, {TYPE_INT_DESC}),
+             TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type({"y"}, {TYPE_INT_DESC}))});
+    auto result = cast_from_variant(type.to_thrift(), input);
+    ASSERT_EQ(3, result->size());
+    for (size_t row = 0; row < 3; ++row) {
+        EXPECT_FALSE(result->is_null(row)) << "row " << row;
+    }
+    EXPECT_EQ("{a:10,b:{x:1},arr:[{y:7}]}", result->debug_item(0));
+    EXPECT_EQ("{a:NULL,b:{x:2},arr:[{y:8}]}", result->debug_item(1));
+    EXPECT_EQ("{a:30,b:{x:3},arr:[{y:9}]}", result->debug_item(2));
+}
+
 TEST_F(VectorizedCastExprTest, variant_cast_to_struct_throw_mode_matches_generic_cast) {
     for (const auto& [type, value] : std::vector<std::pair<TypeDescriptor, std::string>>{
                  {TYPE_INT_DESC, R"("bad")"},
@@ -3645,6 +4179,81 @@ TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_from_variant) {
             {DatumArray{Datum((int32_t)1), Datum((int32_t)2)}, DatumArray{}}, {0, 1});
     auto result = cast_from_variant(gen_array_type_desc(TPrimitiveType::INT), variant_col);
     ASSERT_EQ("[[1,2], NULL]", result->debug_string());
+}
+
+// The element cast does not take views here, so a rebuilt array row must be expanded and released while it is
+// resolved instead of being retained for the whole batch.
+TEST_F(VectorizedCastExprTest, root_typed_only_array_cast_to_varchar_from_variant) {
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    auto array_col = ColumnHelper::create_column(array_type, true);
+    array_col->append_datum(Datum(DatumArray{Datum(Slice("aa")), Datum(Slice("bb"))}));
+    array_col->append_nulls(1);
+    auto variant_col = cast_to_variant(array_type, array_col);
+    auto result = cast_from_variant(array_type.to_thrift(), variant_col);
+    ASSERT_EQ("[['aa','bb'], NULL]", result->debug_string());
+}
+
+// An ARRAY<STRUCT<...>> cast over a shredded variant column: the elements are views of the base payload and share
+// its decoded dictionary. (A rebuilt array root cannot carry an object-path overlay, so this path is always
+// borrowed; the rebuilt array path is covered by the root typed-only ARRAY<INT> case.)
+TEST_F(VectorizedCastExprTest, variant_cast_shredded_array_of_struct_rows) {
+    const std::vector<std::string> remains = {
+            R"([{"a":1,"b":2},{"a":3,"b":4}])",
+            R"([{"a":5,"b":6}])",
+    };
+    auto metadata = BinaryColumn::create();
+    auto remain = BinaryColumn::create();
+    for (const auto& json : remains) {
+        VariantRowValue row = make_variant_row_from_json(json);
+        auto row_metadata = row.get_metadata().raw();
+        auto row_value = row.get_value().raw();
+        metadata->append(Slice(row_metadata.data(), row_metadata.size()));
+        remain->append(Slice(row_value.data(), row_value.size()));
+    }
+    auto typed_a = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    typed_a->append_nulls(2);
+    MutableColumns typed;
+    typed.emplace_back(std::move(typed_a));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata), std::move(remain));
+
+    VariantRowRef ref;
+    ASSERT_TRUE(variants->try_get_row_ref(0, &ref));
+    ASSERT_TRUE(variants->try_get_row_ref(1, &ref));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor element_type = TypeDescriptor::create_struct_type({"a", "b"}, {TYPE_BIGINT_DESC, TYPE_BIGINT_DESC});
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(element_type);
+    auto result = cast_from_variant(array_type.to_thrift(), input);
+    ASSERT_EQ(2, result->size());
+    EXPECT_EQ("[{a:1,b:2},{a:3,b:4}]", result->debug_item(0));
+    EXPECT_EQ("[{a:5,b:6}]", result->debug_item(1));
+}
+
+// A damaged dictionary must not be read out of bounds when the array cast decodes it up front: the array payload is
+// still valid, so the elements come out with NULL fields instead of failing the query.
+TEST_F(VectorizedCastExprTest, variant_cast_truncated_metadata_keeps_null_elements) {
+    VariantRowValue row =
+            make_variant_row_from_json(R"([{"a":1,"b":2,"c":3,"d":4,"e":5},{"a":6,"b":7,"c":8,"d":9,"e":10}])");
+    auto raw_metadata = row.get_metadata().raw();
+    std::string truncated_metadata(raw_metadata.data(), 3);
+    auto metadata = BinaryColumn::create();
+    metadata->append(Slice(truncated_metadata));
+    auto raw_value = row.get_value().raw();
+    auto remain = BinaryColumn::create();
+    remain->append(Slice(raw_value.data(), raw_value.size()));
+    auto variants = VariantColumn::create();
+    variants->set_shredded_columns({}, {}, {}, std::move(metadata), std::move(remain));
+
+    ColumnPtr input = std::move(variants);
+    TypeDescriptor element_type = TypeDescriptor::create_struct_type(
+            {"a", "b", "c", "d", "e"}, {TYPE_INT_DESC, TYPE_INT_DESC, TYPE_INT_DESC, TYPE_INT_DESC, TYPE_INT_DESC});
+    TypeDescriptor array_type = TypeDescriptor::create_array_type(element_type);
+    auto result = cast_from_variant(array_type.to_thrift(), input);
+    ASSERT_EQ(1, result->size());
+    // Five projected fields and five object fields take the position-table path, which must not read the truncated
+    // dictionary: the elements themselves stay non-null, their fields do not resolve.
+    EXPECT_EQ("[{a:NULL,b:NULL,c:NULL,d:NULL,e:NULL},{a:NULL,b:NULL,c:NULL,d:NULL,e:NULL}]", result->debug_item(0));
 }
 
 // Verifies base_shredded root scalar keeps cast semantics equivalent to typed-only on same/different target types.
@@ -3821,6 +4430,195 @@ TEST_F(VectorizedCastExprTest, variant_nan_cast_to_json_follows_double_cast) {
     ColumnPtr null_result = cast_from_variant(json_type, make_column(false), true);
     ASSERT_EQ(1, null_result->size());
     EXPECT_TRUE(null_result->is_null(0));
+}
+
+// A constant JSON source is unpacked by ColumnViewer, so every JSON -> nested type cast only builds
+// a single physical row and has to re-wrap the result in a ConstColumn; CastJsonToMap did not, and
+// handed a one-row non-constant column into a chunk of many rows (BE SIGSEGV in MapElementExpr).
+// cast_nested_to_json in turn had no ConstColumn overload, fell through to the NotSupported
+// template and silently produced NULL for to_json() of a constant cast-to-struct.
+TEST_F(VectorizedCastExprTest, const_json_to_nested_keeps_row_count) {
+    constexpr size_t kNumRows = 10;
+
+    auto json = JsonValue::parse(R"({"c":7})");
+    ASSERT_TRUE(json.ok());
+    auto json_column = JsonColumn::create();
+    json_column->append(&json.value());
+    ColumnPtr const_json = ConstColumn::create(std::move(json_column), kNumRows);
+    ASSERT_EQ(kNumRows, const_json->size());
+
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 2;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    cast_expr.child_type = to_thrift(TYPE_JSON);
+
+    TExprNode child_node = cast_expr;
+    child_node.type = gen_type_desc(to_thrift(TYPE_JSON));
+
+    // CAST(<constant json> AS STRUCT<c INT>)
+    {
+        cast_expr.type = gen_struct_type_desc({to_thrift(TYPE_INT)}, {"c"});
+        ObjectPool pool;
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr));
+        ASSERT_TRUE(expr != nullptr);
+        MockColumnExpr child(child_node, const_json);
+        expr->_children.push_back(&child);
+
+        ColumnPtr result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kNumRows, result->size());
+
+        // to_json() over the constant struct.
+        auto json_result = cast_nested_to_json(result, /*allow_throw_exception=*/true);
+        ASSERT_TRUE(json_result.ok()) << json_result.status();
+        ASSERT_EQ(kNumRows, (*json_result)->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE((*json_result)->is_null(i)) << "row " << i;
+            EXPECT_EQ(R"({"c": 7})", (*json_result)->debug_item(i)) << "row " << i;
+        }
+    }
+
+    // CAST(<constant json> AS MAP<VARCHAR,INT>)
+    {
+        cast_expr.type = gen_map_type_desc(to_thrift(TYPE_VARCHAR), to_thrift(TYPE_INT));
+        ObjectPool pool;
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr));
+        ASSERT_TRUE(expr != nullptr);
+        MockColumnExpr child(child_node, const_json);
+        expr->_children.push_back(&child);
+
+        ColumnPtr result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kNumRows, result->size());
+
+        auto json_result = cast_nested_to_json(result, /*allow_throw_exception=*/true);
+        ASSERT_TRUE(json_result.ok()) << json_result.status();
+        ASSERT_EQ(kNumRows, (*json_result)->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE((*json_result)->is_null(i)) << "row " << i;
+            EXPECT_EQ(R"({"c": 7})", (*json_result)->debug_item(i)) << "row " << i;
+        }
+    }
+}
+
+namespace {
+
+TTypeDesc gen_array_of_struct_type_desc(size_t num_fields) {
+    std::vector<TTypeNode> types_list;
+    TTypeDesc type_desc;
+
+    TTypeNode type_array;
+    type_array.type = TTypeNodeType::ARRAY;
+    types_list.push_back(type_array);
+
+    TTypeNode type_struct;
+    type_struct.type = TTypeNodeType::STRUCT;
+    std::vector<TStructField> fields;
+    for (size_t i = 0; i < num_fields; i++) {
+        TStructField field;
+        field.__set_name("c" + std::to_string(i));
+        fields.push_back(field);
+    }
+    type_struct.__set_struct_fields(fields);
+    types_list.push_back(type_struct);
+
+    for (size_t i = 0; i < num_fields; i++) {
+        TTypeNode type_scalar;
+        TScalarType scalar_type;
+        scalar_type.__set_type(TPrimitiveType::INT);
+        scalar_type.__set_precision(0);
+        scalar_type.__set_scale(0);
+        scalar_type.__set_len(0);
+        type_scalar.__set_scalar_type(scalar_type);
+        types_list.push_back(type_scalar);
+    }
+
+    type_desc.__set_types(types_list);
+    return type_desc;
+}
+
+} // namespace
+
+// The struct cast resolves every field of every element up front unless that matrix exceeds its budget. 2100
+// elements x 128 fields is larger than the 4 MiB budget, so this exercises the on-demand resolution path.
+TEST_F(VectorizedCastExprTest, variant_array_to_wide_struct_uses_bounded_resolution) {
+    constexpr size_t kElements = 2100;
+    constexpr size_t kFields = 128;
+    std::string json = "[";
+    json.reserve(kElements * 12 + 2);
+    for (size_t i = 0; i < kElements; i++) {
+        if (i > 0) {
+            json += ",";
+        }
+        json += (i % 2 == 0) ? R"({"c0":1})" : R"({"c1":2})";
+    }
+    json += "]";
+
+    auto encoded = VariantEncoder::encode_json_text_to_variant(json);
+    ASSERT_TRUE(encoded.ok());
+    auto input = VariantColumn::create();
+    input->append(encoded.value());
+    auto result = cast_from_variant(gen_array_of_struct_type_desc(kFields), input);
+    ASSERT_NE(nullptr, result);
+    // A non-nullable input keeps the nullable array result, like the pre-existing two-pass cast.
+    ASSERT_TRUE(result->is_nullable());
+
+    const auto* arrays = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(result.get()));
+    ASSERT_EQ(1, arrays->size());
+    ASSERT_EQ(kElements, arrays->offsets().get_data().back());
+    const auto* elements =
+            down_cast<const StructColumn*>(ColumnHelper::get_data_column(arrays->elements_column().get()));
+    ASSERT_EQ(kElements, elements->size());
+    const Column* c0 = elements->field_column_raw_ptr(0);
+    const Column* c1 = elements->field_column_raw_ptr(1);
+    for (size_t i = 0; i < kElements; i++) {
+        if (i % 2 == 0) {
+            EXPECT_EQ("1", c0->debug_item(i));
+            EXPECT_TRUE(c1->is_null(i));
+        } else {
+            EXPECT_TRUE(c0->is_null(i));
+            EXPECT_EQ("2", c1->debug_item(i));
+        }
+    }
+    for (size_t field_idx = 2; field_idx < kFields; field_idx++) {
+        EXPECT_TRUE(elements->field_column_raw_ptr(field_idx)->is_null(0));
+    }
+}
+
+// A float-to-integer cast compiled by JIT compared with the integer max rounded to floating point (2^n), so
+// exactly 2^n was not marked NULL and wrapped to the integer min. The JIT and interpreted casts must agree: NULL for
+// 2^n and for NaN, the value itself below 2^n.
+TEST_F(VectorizedCastExprTest, floatToIntegerOverflowBoundWithJit) {
+    auto check = [&](TPrimitiveType::type from, TPrimitiveType::type to, auto input, bool expect_null) {
+        expr_node.child_type = from;
+        expr_node.type = gen_type_desc(to);
+        // as the FE marks it: an overflowing cast is NULL, and JIT only keeps the null flag of a nullable expression
+        expr_node.__set_is_nullable(true);
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        expr_node.__set_is_nullable(false);
+        expr_node.type = gen_type_desc(expr_node.child_type);
+        constexpr LogicalType FromType = std::is_same_v<decltype(input), float> ? TYPE_FLOAT : TYPE_DOUBLE;
+        MockVectorizedExpr<FromType> col(expr_node, 4, input);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ExprsTestHelper::verify_with_jit(ptr, expr.get(), &runtime_state, [&](ColumnPtr const& ptr) {
+            ASSERT_EQ(4, ptr->size());
+            for (size_t i = 0; i < ptr->size(); ++i) {
+                ASSERT_EQ(expect_null, ptr->is_null(i)) << "from " << from << " to " << to << " row " << i;
+            }
+        });
+    };
+
+    // 2^63 = (double) BIGINT max, 2^31 = (double) INT max: both out of range
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854775808.0, true);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483648.0, true);
+    check(TPrimitiveType::FLOAT, TPrimitiveType::INT, 2147483648.0f, true);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, std::numeric_limits<double>::quiet_NaN(), true);
+    // the largest values below the bound and the lower bound itself fit
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854774784.0, false);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, -9223372036854775808.0, false);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483647.0, false);
 }
 
 } // namespace starrocks

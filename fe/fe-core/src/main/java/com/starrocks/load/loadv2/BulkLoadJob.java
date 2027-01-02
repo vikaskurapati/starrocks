@@ -54,6 +54,8 @@ import com.starrocks.load.FailMsg;
 import com.starrocks.load.routineload.TxnStatusChangeReason;
 import com.starrocks.persist.BrokerPropertiesPersistInfo;
 import com.starrocks.persist.OriginStatementInfo;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.BulkLoadJobCorePB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SqlModeHelper;
@@ -69,6 +71,7 @@ import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -306,6 +309,7 @@ public abstract class BulkLoadJob extends LoadJob {
     @Override
     public void onTaskFailed(long taskId, FailMsg failMsg, TaskAttachment attachment) {
         List<TabletFailInfo> lastFailInfos = null;
+        long attemptTxnId;
         writeLock();
         try {
             // check if job has been completed
@@ -317,8 +321,21 @@ public abstract class BulkLoadJob extends LoadJob {
                 return;
             }
 
+            // A task of an attempt that a retry has replaced says nothing about the current attempt. Aborting
+            // the current transaction for it would waste a retry, and cancel the job once retries run out.
+            if (!isTaskOfCurrentAttempt(taskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", taskId)
+                        .add("txn_id", transactionId)
+                        .add("error_msg", "ignore the failure of a task of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+
             updateTabletFailInfos(attachment);
             lastFailInfos = Lists.newArrayList(failInfos);
+            // The abort below runs after the lock is released; abort the transaction of this task's attempt.
+            attemptTxnId = transactionId;
 
             boolean needRetry = isRetryable(failMsg);
             if (!needRetry) {
@@ -331,13 +348,13 @@ public abstract class BulkLoadJob extends LoadJob {
         }
 
         // For retryable failure, should abort the transaction and retry as soon as possible.
-        // !hasBegunTransaction() means the broker pending task failed before BrokerLoadJob
+        // attemptTxnId == 0 (no transaction begun) means the broker pending task failed before BrokerLoadJob
         // began its load transaction (the pre-split hook runs between the two); there is
         // no GTM record to abort, so the GTM cannot fire afterAborted to drive the retry.
         // Hand off to the subclass hook (passing taskId so the override can ignore stale
         // callbacks from a prior attempt) so a retryable pending-task failure still
         // triggers a retry attempt or terminal cancel if retries are exhausted.
-        if (!hasBegunTransaction()) {
+        if (attemptTxnId == 0L) {
             LOG.debug("Loading task failed before transaction was begun — driving retry directly. " +
                             "job_id: {}, task_id: {}, task fail message: {}",
                     id, taskId, failMsg.getMsg());
@@ -347,12 +364,12 @@ public abstract class BulkLoadJob extends LoadJob {
         try {
             LOG.debug("Loading task with retryable failure try to abort transaction, " +
                             "job_id: {}, task_id: {}, txn_id: {}, task fail message: {}",
-                    id, taskId, transactionId, failMsg.getMsg());
+                    id, taskId, attemptTxnId, failMsg.getMsg());
             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
-                    dbId, transactionId, failMsg.getMsg(), lastFailInfos);
+                    dbId, attemptTxnId, failMsg.getMsg(), lastFailInfos);
         } catch (StarRocksException e) {
             LOG.warn("Loading task failed to abort transaction, job_id: {}, task_id: {}, txn_id: {}, " +
-                    "task fail message: {}, abort exception:", id, taskId, transactionId, failMsg.getMsg(), e);
+                    "task fail message: {}, abort exception:", id, taskId, attemptTxnId, failMsg.getMsg(), e);
         }
     }
 
@@ -414,5 +431,39 @@ public abstract class BulkLoadJob extends LoadJob {
             return;
         }
         unprotectReadEndOperation((LoadJobFinalOperation) txnState.getTxnCommitAttachment(), true);
+    }
+
+    protected BulkLoadJobCorePB toBulkCoreProto() {
+        BulkLoadJobCorePB.Builder builder = BulkLoadJobCorePB.newBuilder();
+        if (tableIds != null) {
+            for (Long tableId : tableIds) {
+                if (tableId != null) {
+                    builder.addTableIds(tableId);
+                }
+            }
+        }
+        if (brokerPersistInfo != null) {
+            builder.setBrokerPersistInfo(brokerPersistInfo.toProto());
+        }
+        if (originStmt != null) {
+            builder.setOriginStmt(originStmt.toProto());
+        }
+        if (sessionVariables != null) {
+            builder.setSessionVariables(ProtoMaps.toStringMapProto(sessionVariables));
+        }
+        return builder.build();
+    }
+
+    protected void fillBulkCoreFromProto(BulkLoadJobCorePB pb) {
+        tableIds = Sets.newHashSet(pb.getTableIdsList());
+        if (pb.hasBrokerPersistInfo()) {
+            brokerPersistInfo = BrokerPropertiesPersistInfo.fromProto(pb.getBrokerPersistInfo());
+        }
+        if (pb.hasOriginStmt()) {
+            originStmt = OriginStatementInfo.fromProto(pb.getOriginStmt());
+        }
+        if (pb.hasSessionVariables()) {
+            sessionVariables = new HashMap<>(pb.getSessionVariables().getValuesMap());
+        }
     }
 }

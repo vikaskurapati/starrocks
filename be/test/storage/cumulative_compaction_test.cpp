@@ -33,6 +33,7 @@
 #include "storage/base_compaction.h"
 #include "storage/chunk_helper.h"
 #include "storage/compaction.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/flat_json_metrics.h"
 #include "storage/rowset/rowset_factory.h"
@@ -47,6 +48,14 @@
 namespace starrocks {
 
 class CumulativeCompactionTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas,
+                        config::max_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework, config::storage_root_path,
+                        config::vertical_compaction_max_columns_per_group,
+                        config::enable_compaction_parallel_merge_init, config::max_segment_file_size,
+                        config::compaction_memory_limit_per_worker>
+            _config_guard;
+
 public:
     ~CumulativeCompactionTest() override {
         if (_engine) {
@@ -285,7 +294,6 @@ public:
         config::enable_event_based_compaction_framework = false;
         Compaction::init(config::max_compaction_concurrency);
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/cumulative_compaction_test";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -316,7 +324,6 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
 protected:
@@ -326,7 +333,6 @@ protected:
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
-    std::string _default_storage_root_path;
 
     int64_t _rowset_id;
     int64_t _version;
@@ -790,6 +796,53 @@ TEST_F(CumulativeCompactionTest, test_delete_version) {
     }
 }
 
+TEST_F(CumulativeCompactionTest, test_parallel_compaction_delete_statistics) {
+    const bool saved_parallel = config::enable_compaction_parallel_merge_init;
+    DeferOp restore_config([&]() { config::enable_compaction_parallel_merge_init = saved_parallel; });
+    create_tablet_schema(DUP_KEYS);
+    auto tablet_meta = std::make_shared<TabletMeta>();
+    create_tablet_meta(tablet_meta.get());
+
+    constexpr int kInputs = 8;
+    for (int i = 0; i < kInputs; ++i) {
+        write_new_version(tablet_meta);
+    }
+    // Each input has eight batches of keys [0, 128), so DELETE k1 = 0 removes
+    // eight rows per input. The remaining rows must satisfy compaction's row-count check.
+    write_delete_version(tablet_meta, _version++);
+    auto tablet = Tablet::create_tablet_from_meta(tablet_meta, StorageEngine::instance()->get_stores()[0]);
+    ASSERT_OK(tablet->init());
+    auto schema = ChunkHelper::convert_schema(_tablet_schema);
+
+    for (bool parallel : {false, true}) {
+        config::enable_compaction_parallel_merge_init = parallel;
+        TabletReader reader(tablet, Version(0, _version - 1), schema);
+        ASSERT_OK(reader.prepare());
+        TabletReaderParams params;
+        params.reader_type = READER_BASE_COMPACTION;
+        params.chunk_size = 32; // Refill every input repeatedly after the prefill.
+        ASSERT_OK(reader.open(params));
+        auto chunk = ChunkFactory::new_chunk(schema, params.chunk_size);
+        int64_t rows = 0;
+        while (true) {
+            chunk->reset();
+            auto st = reader.get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                ASSERT_NE(0, chunk->get_column_by_index(0)->get(i).get_int32());
+            }
+            rows += chunk->num_rows();
+        }
+        EXPECT_EQ(kInputs * 8, reader.stats().rows_del_filtered);
+        EXPECT_EQ(kInputs * 1024, rows + reader.merged_rows() + reader.stats().rows_del_filtered);
+        reader.close();
+        EXPECT_EQ(kInputs * 8, reader.stats().rows_del_filtered); // Closing must not count twice.
+    }
+}
+
 TEST_F(CumulativeCompactionTest, test_missed_and_delete_version) {
     LOG(INFO) << "test_missed_two_version";
     create_tablet_schema(UNIQUE_KEYS);
@@ -941,7 +994,6 @@ TEST_F(CumulativeCompactionTest, test_multi_segment_cumulative_compaction) {
     create_tablet_schema(UNIQUE_KEYS);
 
     config::max_segment_file_size = 128;
-    DeferOp defer([&] { config::max_segment_file_size = 1073741824; });
 
     TabletMetaSharedPtr tablet_meta = std::make_shared<TabletMeta>();
     create_tablet_meta(tablet_meta.get());
@@ -969,7 +1021,6 @@ TEST_F(CumulativeCompactionTest, test_cumulative_single_rowset) {
     create_tablet_schema(UNIQUE_KEYS);
 
     config::max_segment_file_size = 128;
-    DeferOp defer([&] { config::max_segment_file_size = 1073741824; });
 
     TabletMetaSharedPtr tablet_meta = std::make_shared<TabletMeta>();
     create_tablet_meta(tablet_meta.get());

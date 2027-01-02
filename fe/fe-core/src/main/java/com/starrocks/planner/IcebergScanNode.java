@@ -140,6 +140,11 @@ public class IcebergScanNode extends ScanNode {
     }
 
     @Override
+    public boolean isReachLimit() {
+        return reachLimit;
+    }
+
+    @Override
     public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
         IcebergConnectorScanRangeSource source = scanRangeSource;
         if (source != null) {
@@ -162,8 +167,23 @@ public class IcebergScanNode extends ScanNode {
         scanRangeSource = null;
     }
 
+    /**
+     * Starts the file planning of an incremental scan on another thread, so that the scans of a query plan their
+     * files at the same time while the coordinator assigns their first scan ranges one after another. Not for an
+     * equality-delete split: its sources share one trigger and must be pulled by one thread.
+     */
+    public void startPlanningAhead() {
+        if (enableIncrementalScanRanges && morParams == IcebergMORParams.EMPTY && scanRangeSource != null
+                && tvrVersionRange != null && !tvrVersionRange.isEmpty()) {
+            scanRangeSource.startPlanningAhead();
+        }
+    }
+
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (tvrVersionRange.isEmpty() || scanRangeSource == null) {
             return List.of();
         }
@@ -255,12 +275,14 @@ public class IcebergScanNode extends ScanNode {
         long scanBytesCap = -1;
         long scanFilesCap = -1;
         long scanRowsCap = -1;
+        boolean scanWeighted = false;
         ConnectContext connectContext = ConnectContext.get();
         if (connectContext != null && connectContext.isStatisticsConnection()) {
             SessionVariable sessionVariable = connectContext.getSessionVariable();
             scanBytesCap = sessionVariable.getExternalStatsScanBytesCap();
             scanFilesCap = sessionVariable.getExternalStatsScanFilesCap();
             scanRowsCap = sessionVariable.getExternalStatsScanRowsCap();
+            scanWeighted = sessionVariable.isExternalStatsScanWeighted();
         }
 
         // the min/max optimization reads the file statistics of the scanned columns only; the runtime filter probe
@@ -287,6 +309,7 @@ public class IcebergScanNode extends ScanNode {
                         .setScanBytesCap(scanBytesCap)
                         .setScanFilesCap(scanFilesCap)
                         .setScanRowsCap(scanRowsCap)
+                        .setScanWeighted(scanWeighted)
                         .setScanNodeId(getId().asInt())
                         .build();
 

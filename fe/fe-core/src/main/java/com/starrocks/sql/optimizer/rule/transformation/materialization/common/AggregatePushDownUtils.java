@@ -108,6 +108,9 @@ public class AggregatePushDownUtils {
         final Map<ColumnRefOperator, ScalarOperator> aggProjection = Maps.newHashMap();
         final Map<ColumnRefOperator, ScalarOperator> aggColRefToAggMap = Maps.newHashMap();
         final LogicalAggregationOperator origAggregate = inputExpression.getOp().cast();
+        // Without grouping keys the aggregate returns one row even when the join below it matches nothing, so a
+        // rolled-up count must be wrapped in coalesce(..., 0).
+        final boolean hasGroupByKeys = !origAggregate.getGroupingKeys().isEmpty();
 
         // TODO: use aggregate push down context to generate related push-down aggregation functions
         final Map<ColumnRefOperator, CallOperator> aggregations = origAggregate.getAggregations();
@@ -119,14 +122,16 @@ public class AggregatePushDownUtils {
                 Pair<ColumnRefOperator, ColumnRefOperator> newAggPair = ctx.avgToSumCountMapping.get(aggCall);
                 ColumnRefOperator sumColRef = newAggPair.first;
                 CallOperator sumAggCall = ctx.aggColRefToPushDownAggMap.get(sumColRef);
+                // avg is NULL over no rows anyway, so its count half needs no coalesce: an unneeded one only
+                // changes the plan
                 if (!getRollupFinalAggregate(mvRewriteContext, ctx, remapping, sumColRef, sumAggCall, newAggregations,
-                        aggColRefToAggMap)) {
+                        aggColRefToAggMap, false)) {
                     return null;
                 }
                 ColumnRefOperator countColRef = newAggPair.second;
                 CallOperator countAggCall = ctx.aggColRefToPushDownAggMap.get(countColRef);
                 if (!getRollupFinalAggregate(mvRewriteContext, ctx, remapping, countColRef, countAggCall, newAggregations,
-                        aggColRefToAggMap)) {
+                        aggColRefToAggMap, false)) {
                     return null;
                 }
                 if (!aggColRefToAggMap.containsKey(sumColRef) || !aggColRefToAggMap.containsKey(countColRef)) {
@@ -138,7 +143,7 @@ public class AggregatePushDownUtils {
                 aggColRefToAggMap.put(origAggColRef, newAvg);
             } else {
                 if (!getRollupFinalAggregate(mvRewriteContext, ctx, remapping, origAggColRef, aggCall, newAggregations,
-                        aggColRefToAggMap)) {
+                        aggColRefToAggMap, !hasGroupByKeys)) {
                     return null;
                 }
             }
@@ -184,7 +189,8 @@ public class AggregatePushDownUtils {
                                                    ColumnRefOperator origAggColRef,
                                                    CallOperator aggCall,
                                                    Map<ColumnRefOperator, CallOperator> newAggregations,
-                                                   Map<ColumnRefOperator, ScalarOperator> aggColRefToAggMap) {
+                                                   Map<ColumnRefOperator, ScalarOperator> aggColRefToAggMap,
+                                                   boolean coalesceCount) {
         final ColumnRefFactory queryColumnRefFactory = mvRewriteContext.getMaterializationContext().getQueryRefFactory();
         CallOperator newAggregate = getRollupFinalAggregate(mvRewriteContext, ctx, remapping, origAggColRef, aggCall);
         if (newAggregate == null) {
@@ -201,42 +207,49 @@ public class AggregatePushDownUtils {
         Preconditions.checkArgument(newArg0 != null, "Aggregation's arg0 is null after " +
                 "remapping, aggColRef:{}, aggCall:{}", origAggColRef, aggCall);
         if (!newAggregate.isAggregate()) {
-            int foundIndex = 0;
-            if (!newAggregate.isAggregate()) {
-                foundIndex = -1;
-                for (int i = 0; i < newAggregate.getChildren().size(); i++) {
-                    if (newAggregate.getChild(i) instanceof CallOperator) {
-                        CallOperator call = (CallOperator) newAggregate.getChild(i);
-                        if (call.isAggregate()) {
-                            foundIndex = i;
-                            realAggregate = call;
-                            break;
-                        }
-                    }
-                }
-                if (foundIndex == -1) {
-                    logMVRewrite(mvRewriteContext,
-                            "no aggregate functions found: " + newAggregate.getChildren());
-                    return false;
-                }
+            List<Integer> aggregatePath = Lists.newArrayList();
+            if (!findAggregatePath(newAggregate, aggregatePath)) {
+                logMVRewrite(mvRewriteContext, "no aggregate functions found: " + newAggregate.getChildren());
+                return false;
             }
-            realAggregate = replaceAggFuncArgument(mvRewriteContext, realAggregate, newArg0, foundIndex);
+            CallOperator projection = (CallOperator) newAggregate.clone();
+            CallOperator parent = projection;
+            for (int depth = 0; depth < aggregatePath.size() - 1; depth++) {
+                parent = (CallOperator) parent.getChild(aggregatePath.get(depth));
+            }
+            int aggregateIndex = aggregatePath.get(aggregatePath.size() - 1);
+            realAggregate = replaceAggFuncArgument(mvRewriteContext, (CallOperator) parent.getChild(aggregateIndex),
+                    newArg0, 0);
             ColumnRefOperator newAggColRef = queryColumnRefFactory.create(realAggregate,
                     realAggregate.getType(), realAggregate.isNullable());
             newAggregations.put(newAggColRef, realAggregate);
-            CallOperator copyProject = (CallOperator) newAggregate.clone();
-            copyProject.setChild(foundIndex, newAggColRef);
-            // replace original projection to newProjColRef.
-            aggColRefToAggMap.put(origAggColRef, copyProject);
+            parent.setChild(aggregateIndex, newAggColRef);
+            aggColRefToAggMap.put(origAggColRef, genRollupProject(aggCall, projection, !coalesceCount));
         } else {
             realAggregate = replaceAggFuncArgument(mvRewriteContext, realAggregate, newArg0, 0);
             ColumnRefOperator newAggColRef = queryColumnRefFactory.create(realAggregate,
                     realAggregate.getType(), realAggregate.isNullable());
             newAggregations.put(newAggColRef, realAggregate);
             // replace original projection to newAggColRef or no need to change?
-            aggColRefToAggMap.put(origAggColRef, genRollupProject(aggCall, newAggColRef, true));
+            aggColRefToAggMap.put(origAggColRef, genRollupProject(aggCall, newAggColRef, !coalesceCount));
         }
         return true;
+    }
+
+    private static boolean findAggregatePath(CallOperator call, List<Integer> path) {
+        if (call.isAggregate()) {
+            return true;
+        }
+        for (int i = 0; i < call.getChildren().size(); i++) {
+            if (call.getChild(i) instanceof CallOperator child) {
+                path.add(i);
+                if (findAggregatePath(child, path)) {
+                    return true;
+                }
+                path.remove(path.size() - 1);
+            }
+        }
+        return false;
     }
 
     private static CallOperator getRollupFinalAggregate(MvRewriteContext mvRewriteContext,

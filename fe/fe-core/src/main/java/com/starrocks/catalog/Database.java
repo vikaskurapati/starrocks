@@ -42,6 +42,7 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Table.TableType;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
 import com.starrocks.catalog.system.sys.SysDb;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -53,6 +54,9 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
 import com.starrocks.persist.DropInfo;
+import com.starrocks.persist.gson.SubtypeNotFoundException;
+import com.starrocks.persist.proto.DatabasePB;
+import com.starrocks.persist.proto.FunctionPB;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.statistic.StatsConstants;
@@ -297,6 +301,25 @@ public class Database extends MetaObject implements Writable {
             });
         } finally {
             locker.unLockDatabase(id, LockType.WRITE);
+        }
+
+        // A temporary table can never be recovered, so every drop of one deletes it, forced or not, as dropTable
+        // does for a force drop, and LocalMetastore#replayDropTable deletes it the same way. A cloud-native table
+        // then sits in the recycle bin as unrecoverable on every frontend until the leader's recycle bin erases it;
+        // that erase, journaled, is what takes it out of the other recycle bins and its tablets out of every
+        // TabletInvertedIndex.
+        try {
+            table.delete(getId(), false);
+        } catch (Exception e) {
+            // The drop is journaled and done, so the caller must still take the table out of its session: otherwise
+            // this frontend, once a follower, fails to replay the session's next temporary table of the same name.
+            // The delete fails so when this frontend stops being the leader while it runs, as the journal then
+            // refuses the record the delete writes for an auto-increment column. Delete the table as a replayed drop
+            // does, which writes nothing to the journal: this frontend then holds it in its recycle bin like every
+            // other one, and lets it go with the erase that the next leader journals.
+            LOG.warn("Failed to delete dropped temporary table '{}' of database '{}', deleting it as a replayed "
+                    + "drop does. tableId: {}", tableName, fullQualifiedName, tableId, e);
+            table.delete(getId(), true);
         }
     }
 
@@ -725,5 +748,65 @@ public class Database extends MetaObject implements Writable {
                 .filter(table -> table instanceof OlapTable)
                 .mapToInt(table -> ((OlapTable) table).getPartitionsCount())
                 .sum();
+    }
+
+    /** Image v3 form: the database without its tables, which are entries of the TABLE section. */
+    public DatabasePB toProto() {
+        DatabasePB.Builder builder = DatabasePB.newBuilder()
+                .setMeta(toMetaObjectProto())
+                .setId(id)
+                .setDataQuotaBytes(dataQuotaBytes)
+                .setReplicaQuotaSize(replicaQuotaSize);
+        if (fullQualifiedName != null) {
+            builder.setFullQualifiedName(fullQualifiedName);
+        }
+        // Keyed by function name in memory; each function carries its name.
+        for (List<Function> functions : name2Function.values()) {
+            for (Function function : functions) {
+                if (function != null) {
+                    builder.addFunctions(function.toProto());
+                }
+            }
+        }
+        return builder.build();
+    }
+
+    public static Database fromProto(DatabasePB pb) {
+        // The same constructor GSON uses.
+        Database database = new Database();
+        if (pb.hasMeta()) {
+            database.fillFromMetaObjectProto(pb.getMeta());
+        }
+        database.id = pb.getId();
+        Preconditions.checkArgument(pb.hasFullQualifiedName() && !pb.getFullQualifiedName().isEmpty(),
+                "missing name of image database %s", database.id);
+        database.fullQualifiedName = pb.getFullQualifiedName();
+        database.name2Function = Maps.newConcurrentMap();
+        for (FunctionPB functionPb : pb.getFunctionsList()) {
+            Function function;
+            try {
+                function = Function.fromProto(functionPb);
+            } catch (SubtypeNotFoundException e) {
+                if (!Config.metadata_ignore_unknown_subtype) {
+                    throw e;
+                }
+                // Match v2's per-function filtering; propagating to the entry reader would skip the whole database.
+                LOG.warn("ignore function {} in database {} ({}): unknown subtype {}",
+                        functionPb.getCore().getName().getFn(), database.fullQualifiedName,
+                        database.id, e.getSubtype(), e);
+                continue;
+            }
+            FunctionName name = function.getFunctionName();
+            Preconditions.checkArgument(name != null && name.getFunction() != null && !name.getFunction().isEmpty(),
+                    "missing function name in image database %s (%s)", database.fullQualifiedName, database.id);
+            database.name2Function.computeIfAbsent(name.getFunction(), ignored -> new ArrayList<>()).add(function);
+        }
+        if (pb.hasDataQuotaBytes()) {
+            database.dataQuotaBytes = pb.getDataQuotaBytes();
+        }
+        if (pb.hasReplicaQuotaSize()) {
+            database.replicaQuotaSize = pb.getReplicaQuotaSize();
+        }
+        return database;
     }
 }

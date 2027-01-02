@@ -62,6 +62,7 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_updates.h"
 #include "storage/utils.h"
+#include "storage_primitive/flat_json_config.h"
 #include "storage_primitive/primary_key_encoder.h"
 
 namespace starrocks::lake {
@@ -412,6 +413,7 @@ static DelInterleavePlan build_del_interleave_plan(const TxnLogPB_OpWrite& op_wr
 }
 
 DEFINE_FAIL_POINT(hook_publish_primary_key_tablet);
+DEFINE_FAIL_POINT(lake_pk_apply_delvec_inconsistent);
 // |metadata| contain last tablet meta info with new version
 Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                                      const TabletMetadataPtr& metadata, Tablet* tablet,
@@ -538,7 +540,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     bool skip_early_sst_compact = false;
     const bool is_row_mode_partial_update =
             op_write.has_txn_meta() && op_write.rewrite_segments_meta_size() > 0 && op_write.rowset().num_rows() > 0;
-    const bool use_parallel_partial_update = is_row_mode_partial_update && local_segments > 1;
+    // A flexible partial update (flexible_row) publishes its segments one by one: a segment whose rows repeat
+    // a key of an earlier segment of this load must read that segment's merged row as the current value of
+    // the columns its own rows do not declare, which only exists once the earlier segment is in the index.
+    const bool flexible_partial_update = op_write.has_txn_meta() && op_write.txn_meta().flexible_partial_update();
+    const bool use_parallel_partial_update =
+            is_row_mode_partial_update && local_segments > 1 && !flexible_partial_update;
 
     // 2. Process segments in batches. In parallel mode, each batch runs Phase 1 (parallel
     // load+rewrite) then Phase 2 (sequential _do_update), releasing upserts per batch to
@@ -565,8 +572,7 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 // Each task writes only its own per_seg_* element.
                 runner.run([&, i]() {
                     uint32_t idx = i - batch_start;
-                    auto st = state.load_segment(i, params, base_version, true /*resolve conflict*/,
-                                                 false /*no need lock*/);
+                    auto st = state.load_segment(i, params, base_version, false /*no need lock*/);
                     _update_state_cache.update_object_size(state_entry, state.memory_usage());
                     if (st.ok()) {
                         st = state.rewrite_segment(i, txn_id, params, &per_seg_replace[idx], &per_seg_orphans[idx]);
@@ -599,8 +605,7 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
 
             if (!use_parallel_partial_update || batch_end - batch_start <= 1) {
                 // Serial path: load + rewrite inline.
-                RETURN_IF_ERROR(state.load_segment(local_id, params, base_version, true /*resolve conflict*/,
-                                                   false /*no need lock*/));
+                RETURN_IF_ERROR(state.load_segment(local_id, params, base_version, false /*no need lock*/));
                 _update_state_cache.update_object_size(state_entry, state.memory_usage());
                 RETURN_IF_ERROR(state.rewrite_segment(local_id, txn_id, params, &replace_segments, &orphan_files));
                 // Under the same rssid _do_update() gives this segment's rows (global_segment_id): in a
@@ -634,12 +639,6 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 RETURN_IF_ERROR(_do_update_with_condition(params, rowset_id, global_segment_id, condition_column,
                                                           state.upserts(local_id), index, &new_deletes));
             }
-            if (state.auto_increment_deletes(local_id) != nullptr) {
-                RETURN_IF_ERROR(index.erase(*state.auto_increment_deletes(local_id), &new_deletes, del_rebuild_rssid));
-            }
-            update_index_cache_size(index_entry);
-            state.release_segment(local_id);
-            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             if (has_prebuilt_sst(op_write, local_id)) {
                 DelvecPagePB delvec_page_pb = builder->delvec_page(rowset_id + global_segment_id);
                 delvec_page_pb.set_version(metadata->version());
@@ -647,6 +646,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                                                  rowset_id + global_segment_id, metadata->version(), delvec_page_pb,
                                                  dv_generated_during_merge_update));
             }
+            // Only now that this segment's rows, its prebuilt sstable included, are in the index.
+            RETURN_IF_ERROR(
+                    _do_auto_increment_delete(state, local_id, rowset_id + global_segment_id, index, &new_deletes));
+            update_index_cache_size(index_entry);
+            state.release_segment(local_id);
+            _update_state_cache.update_object_size(state_entry, state.memory_usage());
             // Apply del files that logically follow this segment, right after its index update, so the
             // upsert/delete order within this transaction is preserved.
             if (auto it = del_plan.dels_after_segment.find(global_segment_id);
@@ -750,9 +755,11 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
             size_t cur_old = old_del_vec->cardinality();
             size_t cur_add = new_delete.second.size();
             size_t cur_new = new_del_vecs[idx].second->cardinality();
-            // For test purpose, we can set recover flag to test recover mode.
+            // Test hooks can force recovery and retry after building the new delete vector.
             Status test_status = Status::OK();
             TEST_SYNC_POINT_CALLBACK("delvec_inconsistent", &test_status);
+            FAIL_POINT_TRIGGER_EXECUTE(lake_pk_apply_delvec_inconsistent,
+                                       { test_status = Status::InternalError("injected DelVec inconsistency"); });
             if (!test_status.ok()) {
                 builder->set_recover_flag(RecoverFlag::RECOVER_WITH_PUBLISH);
                 return test_status;
@@ -980,6 +987,13 @@ Status PrimaryKeyManager::_handle_column_upsert_mode(const TxnLogPB_OpWrite& op_
                 static_cast<size_t>(std::max<int32_t>(1, config::column_mode_partial_update_insert_batch_size));
 
         SegmentWriterOptions wopts;
+        // The inserted rows are written as a full-schema segment (writer.init() below takes every
+        // column), so a JSON column's physical form is re-derived here. |metadata| is the
+        // version-pinned publish metadata, so this is the table's own config, not a cache probe.
+        if (metadata->has_flat_json_config()) {
+            wopts.flat_json_config = std::make_shared<FlatJsonConfig>();
+            wopts.flat_json_config->update(metadata->flat_json_config());
+        }
         WritableFileOptions fopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
         if (config::enable_transparent_data_encryption) {
             ASSIGN_OR_RETURN(auto pair, KeyCache::instance().create_encryption_meta_pair_using_current_kek());
@@ -1297,6 +1311,30 @@ Status PrimaryKeyManager::_do_delete(uint32_t del_id, uint32_t del_rssid, const 
         }
     }
     state.release_delete(del_id);
+    return Status::OK();
+}
+
+// Erase the keys the auto-increment fill gave a 0 id in segment |segment_id|, whose rssid is |rssid|. Call it once
+// that segment's rows are in the index, its prebuilt sstable included, so the erase finds them there as it does in
+// the memtable. The delete is ordered right after the segment, like a del file that follows it: its tombstone sorts
+// after the sstable (rowid UINT32_MAX vs UINT32_MAX - 1) and before the next segment. The erase moves the memtable's
+// max_rss_rowid even with no key to erase, so erasing before the ingest, or at the rssid of the last segment, let the
+// memtable flushed by the next ingest_sst outrank that sstable, and commit failed with "sstables are not ordered" on
+// every retry.
+Status PrimaryKeyManager::_do_auto_increment_delete(const RowsetUpdateState& state, uint32_t segment_id, uint32_t rssid,
+                                                    LakePersistentIndex& index, DeletesMap* new_deletes) {
+    const auto& keys = state.auto_increment_deletes(segment_id);
+    if (!keys) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(index.erase(*keys, new_deletes, rssid));
+    // No del file records these deletes, so a cold rebuild gets them back only by replaying the segment with its
+    // delete vector, and it does not replay a segment an sstable already covers (an ingested one always does).
+    // Flush the tombstones now so this publish persists them; otherwise a reload finds the key again, at the row
+    // its delete vector deletes.
+    if (!keys->empty()) {
+        RETURN_IF_ERROR(index.sync_flush_all_memtables(config::pk_index_memtable_max_wait_flush_timeout_ms * 1000));
+    }
     return Status::OK();
 }
 
@@ -1652,10 +1690,11 @@ Status PrimaryKeyManager::_do_update_with_condition(const RowsetUpdateStateParam
         // One slot per upserted chunk; each owns the compacted key bytes its deferred lookup reads,
         // so they all have to stay alive until the join below.
         std::vector<std::unique_ptr<ParallelPublishSlot>> slots;
-        // Join before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
-        // destroyed before `upsert_runner` on scope exit, so its own destructor would join too late.
-        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop.
-        DeferOp join_before_unwind([&] { (void)upsert_runner.join(); });
+        // Wait before unwinding: the deferred lookups point into `slots` and `upsert_ctx`, which are
+        // destroyed before `upsert_runner` on scope exit, so its own destructor would wait too late.
+        // Declared last so it runs first. Covers the RETURN_IF_ERROR inside the loop. wait(), not
+        // join(): this may run while unwinding, where building join()'s status could throw.
+        DeferOp wait_before_unwind([&] { upsert_runner.wait(); });
         for (const auto& result : chunk_results) {
             // pk_column is guaranteed non-null when the compare task returned OK; if any task
             // had failed we would have bailed at the RETURN_IF_ERROR(status) above the barrier.
@@ -1752,21 +1791,6 @@ Status PrimaryKeyManager::_handle_index_op(int64_t tablet_id, int64_t base_versi
     _block_cache->update_memory_usage();
 
     return Status::OK();
-}
-
-Status PrimaryKeyManager::get_rowids_from_pkindex(int64_t tablet_id, int64_t base_version,
-                                                  const MutableColumns& upserts,
-                                                  std::vector<std::vector<uint64_t>*>* rss_rowids, bool need_lock) {
-    Status st;
-    st.update(_handle_index_op(tablet_id, base_version, need_lock, [&](LakePersistentIndex& index) {
-        // get rss_rowids for each segment of rowset
-        uint32_t num_segments = upserts.size();
-        for (size_t i = 0; i < num_segments; i++) {
-            auto& pks = *upserts[i];
-            st.update(index.get(pks, (*rss_rowids)[i]));
-        }
-    }));
-    return st;
 }
 
 Status PrimaryKeyManager::get_rowids_from_pkindex(int64_t tablet_id, int64_t base_version,
@@ -1934,7 +1958,7 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
     //     (segment_iterator.cpp), so caching an object built with the rssid makes every later query
     //     look the delvec up under `rowset_id + rssid`, find nothing, and stop masking the rows the
     //     partial update superseded -- duplicate primary keys.
-    //   - `tablet_schema` must match the full rowset schema. The current logical schema can omit a
+    //   - `open_schema` must match the full rowset schema. The current logical schema can omit a
     //     physically stored column after a metadata-only DROP. Segment builds `_column_readers` from
     //     its construction schema, so caching that narrower schema would make an older reader get
     //     defaults instead of the stored data. Keep such opens private to this publish.
@@ -1970,10 +1994,11 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
                 return column.use_zstd_compression() || type == TYPE_JSON || type == TYPE_ARRAY || type == TYPE_MAP ||
                        type == TYPE_STRUCT;
             });
-    auto fetch_values_from_segment =
-            [&](const FileInfo& segment_info, uint32_t segment_id, uint32_t segment_id_in_rowset,
-                const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
-                const std::vector<uint32_t>& read_column_ids, bool allow_segment_cache) -> Status {
+    auto fetch_values_from_segment = [&](const FileInfo& segment_info, uint32_t segment_id,
+                                         uint32_t segment_id_in_rowset, const TabletSchemaCSPtr& open_schema,
+                                         const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
+                                         const std::vector<uint32_t>& read_column_ids,
+                                         bool allow_segment_cache) -> Status {
         FileInfo file_info{.path = params.tablet->segment_location(segment_info.path),
                            .encryption_meta = segment_info.encryption_meta};
         if (segment_info.size.has_value()) {
@@ -1993,9 +2018,8 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             // stays at zero, and the delete vectors and schemas sharing the cache get flushed out
             // with it. Going through TabletManager::load_segment anyway would also be strictly more
             // expensive than the static open, because it hands the Segment a TabletManager and every
-            // column index load then calls update_cache_size(), which walks all of the segment's
-            // column readers and takes a cache lock. The static open leaves that pointer null and
-            // skips the whole accounting path.
+            // column index load then calls update_cache_size(), which takes a cache lock. The static
+            // open leaves that pointer null and skips the whole accounting path.
             //
             // Comparing the cache's own usage against its capacity does NOT work as a signal -- an LRU
             // evicts to stay under capacity, so it reports room even while it thrashes.
@@ -2017,10 +2041,10 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             // reader per schema column on every publish. Segment::open() is `_open_once` guarded, so
             // a cached entry turns the open into a no-op.
             segment = tablet_mgr->load_segment(file_info, segment_id_in_rowset, segment_io_opts,
-                                               /*fill_meta_cache=*/true, tablet_schema);
+                                               /*fill_meta_cache=*/true, open_schema);
         } else {
-            segment = Segment::open(fs, file_info, segment_id_in_rowset, tablet_schema, nullptr, nullptr,
-                                    segment_io_opts);
+            segment =
+                    Segment::open(fs, file_info, segment_id_in_rowset, open_schema, nullptr, nullptr, segment_io_opts);
         }
         if (!segment.ok()) {
             LOG(WARNING) << "Fail to open rssid: " << segment_id << " path: " << file_info.path << " : "
@@ -2087,6 +2111,9 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
         return Status::OK();
     };
 
+    // GlobalTabletSchemaMap holds weak references. Keep the schema of the last segment until the next one has
+    // looked up its own, so that the segments written with one schema do not each build it again.
+    TabletSchemaPtr rowset_schema;
     for (const auto& [rssid, rowids] : rowids_by_rssid) {
         if (fs == nullptr) {
             auto root_path = params.tablet->metadata_root_location();
@@ -2111,10 +2138,12 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             allow_segment_cache = pin->second == params.tablet_schema->id() &&
                                   params.metadata->historical_schemas().contains(pin->second);
         }
-        // Keep the current schema for read ordinals, DCG lookup and casts even when the rowset's
-        // construction schema differs. Bypass both cache lookup and insertion in that case.
+        // Open the segment with the schema its rowset was written with, and keep the current schema for
+        // read ordinals, DCG lookup and casts. Bypass both cache lookup and insertion when the two differ.
+        rowset_schema = base_rowset_schema(params, rowset_id);
         RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid, rssid - rowset_id,
-                                                  params.tablet_schema, rowids, column_ids, allow_segment_cache));
+                                                  rowset_schema, params.tablet_schema, rowids, column_ids,
+                                                  allow_segment_cache));
     }
     if (auto_increment_state != nullptr && with_default) {
         if (fs == nullptr) {
@@ -2122,7 +2151,15 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             ASSIGN_OR_RETURN(fs, FileSystemFactory::CreateSharedFromString(root_path));
         }
         uint32_t segment_id = auto_increment_state->segment_id;
-        const std::vector<uint32_t>& rowids = auto_increment_state->rowids;
+        const std::vector<uint32_t>* rowids = &auto_increment_state->rowids;
+        std::vector<uint32_t> shifted_rowids;
+        if (auto_increment_state->physical_rowid_base != 0) {
+            TRY_CATCH_BAD_ALLOC(shifted_rowids = *rowids);
+            for (uint32_t& rowid : shifted_rowids) {
+                rowid += auto_increment_state->physical_rowid_base;
+            }
+            rowids = &shifted_rowids;
+        }
         const std::vector<uint32_t> auto_increment_col_partial_id(1, auto_increment_state->id);
         FileInfo info;
         const auto& segment_meta = params.op_write.rowset().segment_metas(segment_id);
@@ -2138,9 +2175,9 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
         // `auto_increment_state->schema` covers only the partial-update columns, and the file is this
         // transaction's own segment, read once. Keep it off the metacache: there is nothing to reuse,
         // and a cached narrow Segment would make later readers of this file miss the columns it omits.
-        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, segment_id,
+        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, segment_id, auto_increment_state->schema,
                                                   // use partial segment column offset id to get the column
-                                                  auto_increment_state->schema, rowids, auto_increment_col_partial_id,
+                                                  auto_increment_state->schema, *rowids, auto_increment_col_partial_id,
                                                   /*allow_segment_cache=*/false));
     }
     cost_str << " [fetch vals by rowid] " << watch.elapsed_time();

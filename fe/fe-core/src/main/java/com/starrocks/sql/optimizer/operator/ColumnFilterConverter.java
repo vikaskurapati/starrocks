@@ -47,6 +47,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -237,6 +238,18 @@ public class ColumnFilterConverter {
         boolean plateaus = false;
         if (optPartitionExprs.isPresent()) {
             ScalarOperator mapped = convertPredicate(predicate, optPartitionExprs.get());
+            if (mapped == predicate && optPartitionExprs.get().size() == 1
+                    && predicate instanceof BinaryPredicateOperator
+                    && predicate.getChild(0) instanceof ColumnRefOperator columnRef
+                    && changesDomain(optPartitionExprs.get().get(0), columnRef)) {
+                // The partition expression did not map this bound, so it is still a value of the source column,
+                // not a partition value. The pruner would convert it to the partition key's type on its own terms,
+                // not through the expression: a string goes through a strict date parse that drops a time part, so
+                // b < '2024-01-02 00:00:00' would become < 2024-01-02 on a str2date() partition and prune away the
+                // partition of '2024-01-02', a smaller string. Next to a mapped bound on the same column, the two
+                // literals would not even compare. Such a bound does not prune.
+                return;
+            }
             if (mapped != predicate && optPartitionExprs.get().size() == 1
                     && predicate.getChild(0) instanceof ColumnRefOperator columnRef
                     && predicate.getChild(1) instanceof ConstantOperator) {
@@ -290,6 +303,20 @@ public class ColumnFilterConverter {
                 }
             }
         }
+    }
+
+    /**
+     * Whether the partition expression takes {@code columnRef} into another domain, so that a value of the column
+     * is not a partition value: str2date() or a cast turns a string into a date, from_unixtime() a number into a
+     * DATETIME. date_trunc() keeps the column's own type and does not.
+     */
+    private static boolean changesDomain(Expr partitionExpr, ColumnRefOperator columnRef) {
+        if (!PartitionUtil.isConvertToDate(partitionExpr.getType(), columnRef.getType())) {
+            return false;
+        }
+        List<SlotRef> slots = new ArrayList<>();
+        partitionExpr.collect(SlotRef.class, slots);
+        return slots.stream().anyMatch(slot -> columnRef.getName().equalsIgnoreCase(slot.getColumnName()));
     }
 
     // Build a PartitionColumnFilter range for date_trunc predicates. Returns true if handled.
@@ -787,22 +814,22 @@ public class ColumnFilterConverter {
             try {
                 switch (predicate.getBinaryType()) {
                     case EQ:
-                        filter.setLowerBound(convertLiteral(column.getType(), child), true);
-                        filter.setUpperBound(convertLiteral(column.getType(), child), true);
+                        filter.setLowerBound(convertFilterLiteral(column.getType(), child), true);
+                        filter.setUpperBound(convertFilterLiteral(column.getType(), child), true);
                         break;
                     case LE:
-                        filter.setUpperBound(convertLiteral(column.getType(), child), true);
+                        filter.setUpperBound(convertFilterLiteral(column.getType(), child), true);
                         filter.lowerBoundInclusive = true;
                         break;
                     case LT:
-                        filter.setUpperBound(convertLiteral(column.getType(), child), false);
+                        filter.setUpperBound(convertFilterLiteral(column.getType(), child), false);
                         filter.lowerBoundInclusive = true;
                         break;
                     case GE:
-                        filter.setLowerBound(convertLiteral(column.getType(), child), true);
+                        filter.setLowerBound(convertFilterLiteral(column.getType(), child), true);
                         break;
                     case GT:
-                        filter.setLowerBound(convertLiteral(column.getType(), child), false);
+                        filter.setLowerBound(convertFilterLiteral(column.getType(), child), false);
                         break;
                     default:
                         break;
@@ -834,10 +861,17 @@ public class ColumnFilterConverter {
             List<LiteralExpr> list = Lists.newArrayList();
             try {
                 for (int i = 1; i < predicate.getChildren().size(); i++) {
-                    list.add(convertLiteral(column.getType(), (ConstantOperator) predicate.getChild(i)));
+                    list.add(convertFilterLiteral(column.getType(), (ConstantOperator) predicate.getChild(i)));
                 }
 
                 PartitionColumnFilter filter = context.getOrDefault(column.getName(), new PartitionColumnFilter());
+                // The listed values are the column's own values for the column or an integer cast of it, but not for
+                // a partition expression such as date_trunc('day', dt), which holds for every dt in a day.
+                ScalarOperator left = predicate.getChild(0);
+                if (!left.isColumnRef() && !(left instanceof CastOperator)) {
+                    filter.setFromFunctionCall();
+                    filter.setInPredicateFromFunctionCall();
+                }
                 if (null != filter.getInPredicateLiterals()) {
                     filter.getInPredicateLiterals().addAll(list);
                 } else {
@@ -877,6 +911,14 @@ public class ColumnFilterConverter {
 
             return predicate;
         }
+    }
+
+    // A filter on a VARBINARY column keeps the value's bytes, which tablet pruning orders and hashes the way the BE does.
+    private static LiteralExpr convertFilterLiteral(Type type, ConstantOperator constant) throws AnalysisException {
+        if (constant.getType().isBinaryType() && !constant.isNull()) {
+            return new VarBinaryLiteral(constant.getBinary());
+        }
+        return convertLiteral(type, constant);
     }
 
     public static LiteralExpr convertLiteral(ConstantOperator operator) throws AnalysisException {
@@ -928,7 +970,7 @@ public class ColumnFilterConverter {
             case VARCHAR:
             case HLL:
                 boolean isConvertToDate = PartitionUtil.isConvertToDate(definedType, operator.getType());
-                literalExpr = new StringLiteral(operator.getVarchar());
+                literalExpr = StringLiteral.forColumnType(operator.getVarchar(), definedType);
                 if (isConvertToDate) {
                     literalExpr = PartitionUtil.convertToDateLiteral(literalExpr);
                 }

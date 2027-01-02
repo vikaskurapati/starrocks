@@ -417,7 +417,7 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
         testRewriteOK(mv, "select max(empid + 1) from emps where deptno = 10");
         testRewriteFail(mv, "select max(empid) from emps where deptno = 10");
         // with typecast, cast(empid as bigint) is rewritten as col1 - 1
-        testRewriteOK(mv, "select max(empid + 2) from emps where deptno = 10").contains("col1 - 1 + 2");
+        testRewriteOK(mv, "select max(empid + 2) from emps where deptno = 10").contains("col1 - 1) + 2");
 
         testRewriteFail(mv, "select max(empid) from emps where deptno = 11");
         testRewriteFail(mv, "select max(empid) from emps");
@@ -427,6 +427,20 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
         mv = "select empid + 1 as col1 from emps_bigint where deptno = 10";
         testRewriteOK(mv, "select max(empid) from emps_bigint where deptno = 10").contains("col1 - 1");
         testRewriteOK(mv, "select empid from emps_bigint where deptno = 10").contains("col1 - 1");
+    }
+
+    @Test
+    public void testFilterOnExpressionDoesNotAnswerFilterOnItsColumn() {
+        String mv = "select empid, name from emps where substr(name, 1, 3) = 'emp'";
+        testRewriteOK(mv, "select empid, name from emps where substr(name, 1, 3) = 'emp'");
+        testRewriteFail(mv, "select empid, name from emps where name = 'emp'");
+
+        mv = "select empid, name from emps where cast(name as char(3)) = 'emp'";
+        testRewriteOK(mv, "select empid, name from emps where cast(name as char(3)) = 'emp'");
+        testRewriteFail(mv, "select empid, name from emps where name = 'emp'");
+
+        mv = "select empid, name from emps where name = 'emp'";
+        testRewriteFail(mv, "select empid, name from emps where cast(name as char(3)) = 'emp'");
     }
 
     @Test
@@ -5867,6 +5881,21 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
         PlanTestBase.assertContains(plan, "   TABLE: mv0\n" +
                 "     PREAGGREGATION: ON\n" +
                 "     PREDICATES: 20: lo_linenumber = 1, 21: lo_shipmode IN ('A', 'a')");
+    }
+
+    @Test
+    public void testRangePredicateRewriteWithInListInsideOrBranch() {
+        String mv = "select lo_orderkey, lo_orderdate, lo_linenumber, lo_shipmode from lineorder " +
+                "where lo_orderdate between 19930101 and 19931231";
+        List<String> queries = ImmutableList.of(
+                "select lo_orderkey from lineorder where lo_orderdate between 19930101 and 19931231 " +
+                        "and (lo_orderkey in (1, 2, 3) or (lo_linenumber = 1 and lo_shipmode in ('AIR', 'MAIL')))",
+                "select lo_orderkey from lineorder where lo_orderdate between 19930101 and 19931231 " +
+                        "and ((lo_linenumber = 1 and lo_shipmode in ('AIR', 'MAIL')) or lo_orderkey in (1, 2, 3))");
+        for (String query : queries) {
+            testRewriteOK(mv, query)
+                    .contains("lo_orderkey IN (1, 2, 3)", "lo_linenumber = 1", "lo_shipmode IN ('AIR', 'MAIL')");
+        }
     }
 
     @Test

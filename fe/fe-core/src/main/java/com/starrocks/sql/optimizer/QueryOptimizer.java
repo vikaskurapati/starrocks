@@ -39,6 +39,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalTreeAnchorOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleSet;
 import com.starrocks.sql.optimizer.rule.ivm.IvmRewriter;
 import com.starrocks.sql.optimizer.rule.join.JoinReorderFactory;
@@ -48,6 +49,7 @@ import com.starrocks.sql.optimizer.rule.transformation.AIFunctionExtractor;
 import com.starrocks.sql.optimizer.rule.transformation.ApplyExceptionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ArrayDistinctAfterAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.CTEProduceAddProjectionRule;
+import com.starrocks.sql.optimizer.rule.transformation.CTESemiJoinReductionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ConvertToEqualForNullRule;
 import com.starrocks.sql.optimizer.rule.transformation.DeriveRangeJoinPredicateRule;
 import com.starrocks.sql.optimizer.rule.transformation.DistinctAggregationOverWindowRule;
@@ -79,6 +81,7 @@ import com.starrocks.sql.optimizer.rule.transformation.PushDownJoinOnExpressionT
 import com.starrocks.sql.optimizer.rule.transformation.PushDownLimitRankingWindowRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownPredicateRankingWindowRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownProjectLimitRule;
+import com.starrocks.sql.optimizer.rule.transformation.PushDownProjectToCTEAnchorRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownTopNBelowAIProjectRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownTopNBelowOuterJoinRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownTopNBelowUnionRule;
@@ -109,12 +112,12 @@ import com.starrocks.sql.optimizer.rule.transformation.pruner.RboTablePruneRule;
 import com.starrocks.sql.optimizer.rule.transformation.pruner.UniquenessBasedTablePruneRule;
 import com.starrocks.sql.optimizer.rule.tree.AIFunctionLoweringRule;
 import com.starrocks.sql.optimizer.rule.tree.AIQuantifiedApplyLoweringRule;
-import com.starrocks.sql.optimizer.rule.tree.AddDecodeNodeForDictStringRule;
 import com.starrocks.sql.optimizer.rule.tree.AddIndexOnlyPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyMinMaxStatisticRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyTuningGuideRule;
 import com.starrocks.sql.optimizer.rule.tree.CloneDuplicateColRefRule;
 import com.starrocks.sql.optimizer.rule.tree.DataCachePopulateRewriteRule;
+import com.starrocks.sql.optimizer.rule.tree.EliminateImpliedSemiJoinRule;
 import com.starrocks.sql.optimizer.rule.tree.EliminateOveruseColumnAccessPathRule;
 import com.starrocks.sql.optimizer.rule.tree.ExchangeSortToMergeRule;
 import com.starrocks.sql.optimizer.rule.tree.ExtractAggregateColumn;
@@ -133,6 +136,7 @@ import com.starrocks.sql.optimizer.rule.tree.PushDownAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownNonGroupedAggregateBelowUnion;
 import com.starrocks.sql.optimizer.rule.tree.RemoveUselessScanOutputPropertyRule;
+import com.starrocks.sql.optimizer.rule.tree.RewriteDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.SemiJoinDeduplicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SimplifyCaseWhenPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SkewShuffleJoinEliminationRule;
@@ -147,7 +151,6 @@ import com.starrocks.sql.optimizer.rule.tree.prunesubfield.PruneSubfieldRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.PushDownSubfieldRule;
 import com.starrocks.sql.optimizer.statistics.JoinKeyContainmentBound;
 import com.starrocks.sql.optimizer.task.OptimizeGroupTask;
-import com.starrocks.sql.optimizer.task.PrepareCollectMetaTask;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.task.TaskScheduler;
 import com.starrocks.sql.optimizer.validate.AIFunctionPlacementValidator;
@@ -158,7 +161,10 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -175,6 +181,7 @@ public class QueryOptimizer extends Optimizer {
     private MvRewriteStrategy mvRewriteStrategy = new MvRewriteStrategy();
     private final TaskScheduler scheduler = new TaskScheduler();
     private Memo memo;
+    private boolean needsInlinedViewPruning;
 
     // collect all LogicalOlapScanOperators in the query before any optimization
     private final List<LogicalOlapScanOperator> allLogicalOlapScanOperators = Lists.newArrayList();
@@ -327,6 +334,11 @@ public class QueryOptimizer extends Optimizer {
             OptimizerTraceUtil.logOptExpression("final plan after dynamic rewrite:\n%s", finalPlan);
         }
 
+        try (Timer ignored = Tracers.watchScope("DistinctAggregateLowering")) {
+            finalPlan = new RewriteDistinctAggregateRule().rewrite(finalPlan, rootTaskContext);
+            OptimizerTraceUtil.logOptExpression("final plan after DISTINCT lowering:\n%s", finalPlan);
+        }
+
         // collect all mv scan operator
         List<PhysicalOlapScanOperator> mvScan = collectAllPhysicalOlapScanOperators(result).stream().
                 filter(scan -> scan.getTable().isMaterializedView()).collect(Collectors.toList());
@@ -366,6 +378,13 @@ public class QueryOptimizer extends Optimizer {
                     "Skip mv rewrite because the query reads a table at an explicit time-travel version");
             return;
         }
+        // MV rewrite would change the plan of an ANN search (approx_* vector function): the search needs the scanned
+        // table's vector index, which a union with an MV, or an MV without that index, does not offer.
+        if (MvUtils.containsApproxVectorFunction(logicOperatorTree)) {
+            OptimizerTraceUtil.logMVPrepare(connectContext,
+                    "Skip mv rewrite because the query runs an ANN search (approx_* vector function)");
+            return;
+        }
         // prepare related mvs if needed and initialize mv rewrite strategy
         new MvRewritePreprocessor(connectContext, columnRefFactory, context, requiredColumns)
                 .prepare(logicOperatorTree);
@@ -391,7 +410,8 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule());
+            boolean canCommuteInnerJoin = InnerToSemiRule.canCommuteInnerJoin(tree, context);
+            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
             deriveLogicalProperty(tree);
@@ -469,10 +489,6 @@ public class QueryOptimizer extends Optimizer {
                 Utils.isOptHasAppliedRule(tree, op -> op.isOpRuleBitSet(OP_MV_UNION_REWRITE));
         OptimizerTraceUtil.logMVPrepare("is further partition prune: {}", isNeedFurtherPartitionPrune);
         if (isNeedFurtherPartitionPrune && context.getQueryMaterializationContext().hasRewrittenSuccess()) {
-            // reset partition prune bit to do partition prune again.
-            MvUtils.getScanOperator(tree).forEach(scan -> {
-                scan.resetOpRuleBit(OP_PARTITION_PRUNED);
-            });
             // Do predicate push down if union rewrite successes.
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             deriveLogicalProperty(tree);
@@ -480,8 +496,7 @@ public class QueryOptimizer extends Optimizer {
             rootTaskContext.setRequiredColumns(requiredColumns.clone());
             scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.PRUNE_COLUMNS_RULES);
             scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PUSH_DOWN_PREDICATE_RULES);
-            // It's necessary for external table since its predicate is not used directly after push down.
-            scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PARTITION_PRUNE_RULES);
+            refreshPartitionPruningAfterPredicatePushdown(tree, rootTaskContext);
             scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PRUNE_EMPTY_OPERATOR_RULES);
             scheduler.rewriteIterative(tree, rootTaskContext, new MVCompensationPruneUnionRule());
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
@@ -656,14 +671,23 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownLimitRankingWindowRule());
         rewriteGroupingSets(tree, rootTaskContext, sessionVariable);
+        if (sessionVariable.isEnableEliminateImpliedSemiJoin() && sessionVariable.isEnableInnerJoinToSemi()) {
+            // After column pruning, which shows that a join in a CTE only outputs one side.
+            CTEUtils.collectCteOperators(tree, context);
+            if (cteContext.needOptimizeCTE()) {
+                deriveLogicalProperty(tree);
+                tree = new EliminateImpliedSemiJoinRule().rewrite(tree, rootTaskContext);
+            }
+        }
         if (sessionVariable.isEnableOuterJoinSemiJoinReduction()) {
             // After predicate pushdown and column pruning, before the CTE phase re-collects the CTEs it adds.
             deriveLogicalProperty(tree);
             scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
         }
-
-        // No heavy metadata operation before external table partition prune
-        prepareMetaOnlyOnce(tree, rootTaskContext);
+        if (sessionVariable.isEnableCteSemiJoinReduction() && cteContext.needOptimizeCTE()) {
+            deriveLogicalProperty(tree);
+            scheduler.rewriteOnce(tree, rootTaskContext, new CTESemiJoinReductionRule());
+        }
 
         // Apply merge-sort execution to window operators with skewed composite partition keys.
         // This rule only annotates windows, so it can run after predicate pushdown.
@@ -731,6 +755,7 @@ public class QueryOptimizer extends Optimizer {
         scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PRUNE_EMPTY_OPERATOR_RULES);
         scheduler.rewriteIterative(tree, rootTaskContext, new CTEProduceAddProjectionRule());
         scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PRUNE_PROJECT_RULES);
+        pruneInlinedViewPlan(tree, rootTaskContext, requiredColumns);
 
         // ArrayDistinctAfterAggRule must run before pushDownAggregation,
         // because push down agg won't have array_distinct project
@@ -755,6 +780,9 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
         scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.META_SCAN_REWRITE_RULES);
+        // A CTE anchor only returns its right child, a projection that MergeProjectWithChildRule adds to it would be
+        // ignored. PRUNE_PROJECT_RULES does not push down a project if there is a limit between it and the anchor.
+        scheduler.rewriteIterative(tree, rootTaskContext, new PushDownProjectToCTEAnchorRule());
         scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
         scheduler.rewriteOnce(tree, rootTaskContext, new PartitionColumnValueOnlyOnScanRule());
         // before MergeProjectWithChildRule, after INLINE_CTE and MergeApplyWithTableFunction
@@ -775,6 +803,13 @@ public class QueryOptimizer extends Optimizer {
 
         // rule based materialized view rewrite
         ruleBasedMaterializedViewRewriteStage2(tree, rootTaskContext, requiredColumns);
+        if (needsInlinedViewPruning) {
+            pruneInlinedViewPlan(tree, rootTaskContext, requiredColumns);
+            // Late pruning separates projects after the final project-merge pass. Fold them back
+            // so joins inside expanded views remain visible to join reordering in the memo.
+            scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
+            scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule());
+        }
 
         // =============================== Rules after the MV rewrite ===============================
         scheduler.rewriteOnce(tree, rootTaskContext, JsonPathRewriteRule.createForOlapScan());
@@ -824,6 +859,58 @@ public class QueryOptimizer extends Optimizer {
         }
     }
 
+    private void pruneInlinedViewPlan(OptExpression tree, TaskContext rootTaskContext, ColumnRefSet requiredColumns) {
+        if (!needsInlinedViewPruning) {
+            return;
+        }
+        // Re-optimize expanded views after CTE predicate and limit pushdown. Removing unused operators first
+        // exposes the valid predicate-pushdown paths; then prune columns no longer needed above the filters.
+        new SeparateProjectRule().rewrite(tree, rootTaskContext);
+        deriveLogicalProperty(tree);
+        rootTaskContext.setRequiredColumns(requiredColumns.clone());
+        scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.PRUNE_COLUMNS_RULES);
+        scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PRUNE_EMPTY_OPERATOR_RULES);
+        // Builders replace scan instances during pushdown. All column identities remain stable,
+        // so use them to recognize unchanged scans and retain their existing partition pruning.
+        Map<ColumnRefSet, ScalarOperator> scanPredicates = new HashMap<>();
+        for (var scan : MvUtils.getScanOperator(tree)) {
+            ScalarOperator predicate = scan.getPredicate();
+            scanPredicates.put(new ColumnRefSet(scan.getColumnMetaToColRefMap().values()),
+                    predicate == null ? null : predicate.clone());
+        }
+        scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PUSH_DOWN_PREDICATE_RULES);
+        refreshPartitionPruningAfterPredicatePushdown(tree, rootTaskContext, scanPredicates);
+        scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PRUNE_EMPTY_OPERATOR_RULES);
+        rootTaskContext.setRequiredColumns(requiredColumns.clone());
+        scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.PRUNE_COLUMNS_RULES);
+        scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PRUNE_EMPTY_OPERATOR_RULES);
+        tree.clearStatsAndInitOutputInfo();
+        deriveLogicalProperty(tree);
+        needsInlinedViewPruning = false;
+    }
+
+    private void refreshPartitionPruningAfterPredicatePushdown(OptExpression tree,
+                                                               TaskContext rootTaskContext) {
+        // UNION compensation can change partition coverage as well as predicates.
+        refreshPartitionPruningAfterPredicatePushdown(tree, rootTaskContext, null);
+    }
+
+    private void refreshPartitionPruningAfterPredicatePushdown(OptExpression tree,
+                                                               TaskContext rootTaskContext,
+                                                               Map<ColumnRefSet, ScalarOperator> previousPredicates) {
+        // View plans and MV rewrites can push predicates into scans that were pruned earlier.
+        // Reset the marker so external scans rebuild ScanOperatorPredicates from the new predicates;
+        // the fragment builder consumes those classified predicates, not scan.getPredicate().
+        for (var scan : MvUtils.getScanOperator(tree)) {
+            ColumnRefSet columns = new ColumnRefSet(scan.getColumnMetaToColRefMap().values());
+            if (previousPredicates == null || !previousPredicates.containsKey(columns)
+                    || !Objects.equals(previousPredicates.get(columns), scan.getPredicate())) {
+                scan.resetOpRuleBit(OP_PARTITION_PRUNED);
+            }
+        }
+        scheduler.rewriteIterative(tree, rootTaskContext, RuleSet.PARTITION_PRUNE_RULES);
+    }
+
     // for single scan node, to make sure we can rewrite
     private boolean viewBasedMvRuleRewrite(OptExpression tree, TaskContext rootTaskContext) {
         QueryMaterializationContext queryMaterializationContext = context.getQueryMaterializationContext();
@@ -863,6 +950,12 @@ public class QueryOptimizer extends Optimizer {
                 isRewrittenSuccess = leftViewScanOperators.isEmpty();
                 if (!isRewrittenSuccess) {
                     MvUtils.replaceLogicalViewScanOperator(tree);
+                    needsInlinedViewPruning = true;
+                    // Expanded views carry explicit Projects, but the MV rewrite rules that follow expect projections
+                    // attached to their operators. Merge them so that column pruning there keeps the input columns.
+                    deriveLogicalProperty(tree);
+                    scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
+                    scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule());
                 }
             }
             OptimizerTraceUtil.logMVRewriteRule("VIEW_BASED_MV_REWRITE", "original view scans size: {}, " +
@@ -1076,7 +1169,6 @@ public class QueryOptimizer extends Optimizer {
         result = new PruneShuffleDistributionNodeRule().rewrite(result, rootTaskContext);
         result = new PruneShuffleColumnRule().rewrite(result, rootTaskContext);
         result = new PhysicalDistributionAggOptRule().rewrite(result, rootTaskContext);
-        result = new AddDecodeNodeForDictStringRule().rewrite(result, rootTaskContext);
         result = new LowCardinalityRewriteRule().rewrite(result, rootTaskContext);
         result = new ApplyMinMaxStatisticRule().rewrite(result, rootTaskContext);
         // Put before ScalarOperatorsReuseRule
@@ -1174,12 +1266,5 @@ public class QueryOptimizer extends Optimizer {
         List<PhysicalOlapScanOperator> list = Lists.newArrayList();
         Utils.extractOperator(tree, list, op -> op instanceof PhysicalOlapScanOperator);
         return list;
-    }
-
-    private void prepareMetaOnlyOnce(OptExpression tree, TaskContext rootTaskContext) {
-        if (rootTaskContext.getOptimizerContext().getSessionVariable().enableParallelPrepareMetadata()) {
-            scheduler.pushTask(new PrepareCollectMetaTask(rootTaskContext, tree));
-            scheduler.executeTasks(rootTaskContext);
-        }
     }
 }

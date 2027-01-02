@@ -77,7 +77,10 @@ import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.KafkaRoutineLoadJob;
 import com.starrocks.load.routineload.KafkaTaskInfo;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
+import com.starrocks.metric.Metric;
+import com.starrocks.metric.MetricLabel;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.metric.PrometheusMetricVisitor;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.WALApplier;
 import com.starrocks.persist.gson.GsonUtils;
@@ -105,6 +108,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -120,6 +124,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -130,6 +135,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
@@ -1111,6 +1117,176 @@ public class DatabaseTransactionMgrTest {
         assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
         assertEquals(7, masterDbTransMgr.getTransactionNum());
         assertNull(masterDbTransMgr.unprotectedGetTxnIdsByLabel(GlobalStateMgrTestUtil.testTxnLable1));
+    }
+
+    // Makes the cleanup of one finished transaction fail at its first step, so that the transaction is left as it was.
+    private static void failCleanupOf(DatabaseTransactionMgr dbTransMgr, long txnId) {
+        Map<Long, TransactionState> finished = Deencapsulation.getField(dbTransMgr, "idToFinalStatusTransactionState");
+        Map<Long, TransactionState> failing = new HashMap<Long, TransactionState>(finished) {
+            @Override
+            public TransactionState remove(Object key) {
+                if (Long.valueOf(txnId).equals(key)) {
+                    throw new IllegalStateException("injected cleanup failure");
+                }
+                return super.remove(key);
+            }
+        };
+        Deencapsulation.setField(dbTransMgr, "idToFinalStatusTransactionState", failing);
+    }
+
+    private static Metric<?> txnCleanupMetric(String name) {
+        for (Metric<?> metric : MetricRepo.getMetricsByName(name)) {
+            for (MetricLabel label : metric.getLabels()) {
+                if (label.getKey().equals("module") && label.getValue().equals("txn")) {
+                    return metric;
+                }
+            }
+        }
+        return null;
+    }
+
+    // The label mapping of a finished transaction is already gone, which is what a transaction that was queued
+    // twice looks like the second time it is cleaned. The round must finish and must not report a failure.
+    @Test
+    public void testRemoveExpiredTxnsToleratesReleasedLabel() throws AnalysisException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        Map<String, Object> labelToTxnIds = Deencapsulation.getField(masterDbTransMgr, "labelToTxnIds");
+        assertNotNull(labelToTxnIds.remove(GlobalStateMgrTestUtil.testTxnLable1));
+        long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+
+        assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
+        assertNull(masterDbTransMgr.getTransactionState(txnId1));
+        assertEquals(failedBefore, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+    }
+
+    // One finished transaction cannot be cleaned. The ones behind it are still cleaned in the same round, the
+    // failure is counted, and the transaction that failed is left as it was so that it can still be queried.
+    @Test
+    public void testRemoveExpiredTxnsGoesOnAfterOneTransactionFails() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        long txnId2 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable2);
+        long txnId3 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable3);
+        masterDbTransMgr.abortTransaction(txnId2, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId3, "aborted for cleanup test", null);
+        assertEquals(3, masterDbTransMgr.getFinishedTxnNums());
+
+        // txnId1 finished first, so it is cleaned first and the other two are behind it.
+        failCleanupOf(masterDbTransMgr, txnId1);
+        long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+
+        assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
+        assertNull(masterDbTransMgr.getTransactionState(txnId2));
+        assertNull(masterDbTransMgr.getTransactionState(txnId3));
+        assertEquals(failedBefore + 1, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+
+        assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTransactionState(txnId1).getTransactionStatus());
+        assertNotNull(masterDbTransMgr.unprotectedGetTxnIdsByLabel(GlobalStateMgrTestUtil.testTxnLable1));
+        // It has left the deque but is still held in memory, so historical_object_num goes on counting it.
+        assertEquals(1, masterDbTransMgr.getFinalStatusTxnNum());
+    }
+
+    // A transaction that fails to be cleaned has left the deque all the same, so it uses up its share of the
+    // count-based quota. Otherwise every failure would evict one more transaction that has not expired.
+    @Test
+    public void testFailedTransactionCountsAgainstEvictionQuota() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        long txnId2 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable2);
+        long txnId3 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable3);
+        long txnId4 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable4);
+        masterDbTransMgr.abortTransaction(txnId2, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId3, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId4, "aborted for cleanup test", null);
+        assertEquals(4, masterDbTransMgr.getFinishedTxnNums());
+        failCleanupOf(masterDbTransMgr, txnId1);
+
+        // None of them is old enough, and the count allows for two fewer than there are.
+        Config.label_keep_max_second = 3600;
+        int originalKeepMaxNum = Config.label_keep_max_num;
+        Config.label_keep_max_num = masterDbTransMgr.getTransactionNum() - 2;
+        try {
+            masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+        } finally {
+            Config.label_keep_max_num = originalKeepMaxNum;
+        }
+
+        // Exactly two left the deque: the one that failed and the one behind it.
+        assertEquals(2, masterDbTransMgr.getFinishedTxnNums());
+        assertNull(masterDbTransMgr.getTransactionState(txnId2));
+        assertNotNull(masterDbTransMgr.getTransactionState(txnId3));
+        assertNotNull(masterDbTransMgr.getTransactionState(txnId4));
+        // The one that failed can still be queried.
+        assertNotNull(masterDbTransMgr.getTransactionState(txnId1));
+    }
+
+    // The checkpoint worker cleans a throwaway copy of the state. A failure there is not reported.
+    @Test
+    public void testCleanupFailureOnCheckpointThreadIsNotCounted() throws AnalysisException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        failCleanupOf(masterDbTransMgr, lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1));
+        long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public static boolean isCheckpointThread() {
+                return true;
+            }
+        };
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+
+        assertEquals(0, masterDbTransMgr.getFinishedTxnNums());
+        assertEquals(failedBefore, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+    }
+
+    // historical_object_num reports the finished transactions kept in memory, whichever way they come and go.
+    @Test
+    public void testHistoricalObjectNumFollowsFinishedTransactions() throws StarRocksException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId1 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable1);
+        long txnId2 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable2);
+        long txnId3 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable3);
+        assertEquals(1, masterDbTransMgr.getFinalStatusTxnNum());
+        masterDbTransMgr.abortTransaction(txnId2, "aborted for cleanup test", null);
+        masterDbTransMgr.abortTransaction(txnId3, "aborted for cleanup test", null);
+        assertEquals(3, masterDbTransMgr.getFinalStatusTxnNum());
+
+        Metric<?> historicalNum = txnCleanupMetric("historical_object_num");
+        Metric<?> failed = txnCleanupMetric("cleanup_failed_total");
+        assertNotNull(historicalNum);
+        assertNotNull(failed);
+        long retained = masterTransMgr.getFinalStatusTxnNum();
+        assertTrue(retained >= 3, "retained " + retained);
+        assertEquals(retained, ((Long) historicalNum.getValue()).longValue());
+
+        PrometheusMetricVisitor visitor = new PrometheusMetricVisitor("starrocks_fe");
+        visitor.visit(historicalNum);
+        visitor.visit(failed);
+        String output = visitor.build();
+        assertTrue(output.contains("starrocks_fe_historical_object_num{module=\"txn\"} " + retained + "\n"), output);
+        assertTrue(output.contains("starrocks_fe_cleanup_failed_total{module=\"txn\"} "), output);
+
+        // deleteTransaction() takes the oldest finished transaction out of the deque.
+        masterDbTransMgr.deleteTransaction(masterDbTransMgr.getTransactionState(txnId1));
+        assertEquals(2, masterDbTransMgr.getFinalStatusTxnNum());
+
+        Config.label_keep_max_second = -1;
+        masterDbTransMgr.removeExpiredTxns(System.currentTimeMillis());
+        assertEquals(0, masterDbTransMgr.getFinalStatusTxnNum());
+        assertEquals(retained - 3, ((Long) historicalNum.getValue()).longValue());
     }
 
     @Test
@@ -2246,6 +2422,358 @@ public class DatabaseTransactionMgrTest {
                 "the aborted transaction must not be back among the running ones");
         assertEquals(nextVersionBefore, racePartition().getNextVersion(),
                 "no partition version may be handed to the aborted transaction");
+    }
+
+    // StarRocksTest#12762: the commit of a routine load task reached COMMITTED but its reply was lost, so the backend
+    // rolls the transaction back. The refused abort must not keep the job's write lock: the publish of this
+    // transaction and the commit of the job's next task wait for that lock while holding the table lock.
+    @Test
+    public void testRefusedAbortOfCommittedRoutineLoadTxnReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20100);
+        UUID taskId = UUID.randomUUID();
+        long txnId = beginRoutineLoadTaskTxn(job, taskId);
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, buildTabletCommitInfoList(),
+                Lists.newArrayList(), routineLoadAttachment(job, taskId));
+        assertEquals(TransactionStatus.COMMITTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+
+        assertThrows(TransactionAlreadyCommitException.class,
+                () -> dbTxnMgr.abortTransaction(txnId, "commit reply lost", null));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.COMMITTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "no task was aborted");
+    }
+
+    // A rollback from the backend and the timeout checker abort the same transaction. The one that gets the
+    // transaction lock second finds it ABORTED, which is not an error, and must not keep the job's write lock.
+    @Test
+    public void testSecondOfTwoConcurrentRoutineLoadAbortsReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20101);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+
+        Throwable[] errors = raceWithRollback(dbTxnMgr, txnId, () -> {
+            dbTxnMgr.abortTransaction(txnId, "transaction timeout", null);
+            return null;
+        });
+
+        assertNull(errors[0], "the abort that finds the transaction ABORTED must return normally");
+        assertNull(errors[1], "the first abort must succeed");
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "abortedTaskNum"), "only the abort that took effect counts");
+    }
+
+    // An abort with abortPrepared=false leaves a PREPARED transaction alone. Routine load does not take this path
+    // today: its only caller, abortTxnWhenCoordinateBeDown, picks transactions coordinated by a BE, and routine load
+    // transactions are coordinated by the FE. The declined abort must still not keep the job's write lock.
+    @Test
+    public void testDeclinedAbortOfPreparedRoutineLoadTxnReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20102);
+        UUID taskId = UUID.randomUUID();
+        long txnId = beginRoutineLoadTaskTxn(job, taskId);
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, -1, buildTabletCommitInfoList(),
+                Lists.newArrayList(), routineLoadAttachment(job, taskId));
+
+        dbTxnMgr.abortTransaction(txnId, false, "coordinate BE is down", null,
+                Lists.newArrayList(), Lists.newArrayList());
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "no task was aborted");
+    }
+
+    // The abort passed beforeAborted and failed to write the edit log, so afterAborted does not run.
+    @Test
+    public void testRoutineLoadAbortEditLogFailureReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20103);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+
+        assertFailsOnTxnEditLogWrite(dbTxnMgr, () -> dbTxnMgr.abortTransaction(txnId, "rollback", null));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARE, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "the failed abort must not count");
+
+        // A retry takes the lock again and releases it through afterAborted.
+        dbTxnMgr.abortTransaction(txnId, "rollback", null);
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "abortedTaskNum"));
+    }
+
+    // The commit passed beforeCommitted and failed to write the edit log, so afterCommitted does not run.
+    @Test
+    public void testRoutineLoadCommitEditLogFailureReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20104);
+        UUID taskId = UUID.randomUUID();
+        long txnId = beginRoutineLoadTaskTxn(job, taskId);
+
+        assertFailsOnTxnEditLogWrite(dbTxnMgr, () -> masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1,
+                txnId, buildTabletCommitInfoList(), Lists.newArrayList(), routineLoadAttachment(job, taskId)));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "committedTaskNum"), "the failed commit must not count");
+
+        // A retry takes the lock again and releases it through afterCommitted.
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, buildTabletCommitInfoList(),
+                Lists.newArrayList(), routineLoadAttachment(job, taskId));
+        assertEquals(TransactionStatus.COMMITTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "committedTaskNum"));
+    }
+
+    // The commit of a transaction that was never prepared passes beforeCommitted and then leaves the transaction as it
+    // was, so afterCommitted does not run.
+    @Test
+    public void testRoutineLoadCommitThatDoesNotMoveTxnReleasesJobLock() throws Exception {
+        Database db = masterGlobalStateMgr.getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDbId1);
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20105);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+
+        assertThrows(TransactionCommitFailedException.class,
+                () -> masterTransMgr.commitPreparedTransaction(db, txnId, 1000L));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARE, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "committedTaskNum"), "the commit did not happen");
+    }
+
+    // A callback that fails while it is told about the abandoned change must not replace the error that stopped the
+    // change, and the transaction lock must still be released.
+    @Test
+    public void testFailingCallbackOnAbandonedTransformKeepsErrorAndReleasesTxnLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId = beginStreamLoadTxn("test_abandon_failing_callback_");
+        long callbackId = 20106;
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(callbackId);
+        AtomicInteger abandonedCalls = new AtomicInteger(0);
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return callbackId;
+            }
+
+            @Override
+            public void onStateTransformAbandoned(TransactionState txnState, TransactionStatus targetStatus) {
+                abandonedCalls.incrementAndGet();
+                throw new IllegalStateException("callback failed");
+            }
+        });
+
+        assertFailsOnTxnEditLogWrite(dbTxnMgr, () -> dbTxnMgr.abortTransaction(txnId, "rollback", null));
+
+        assertEquals(1, abandonedCalls.get());
+        ReentrantReadWriteLock txnLock = Deencapsulation.getField(dbTxnMgr.getTransactionState(txnId), "txnLock");
+        assertFalse(txnLock.isWriteLocked(), "the transaction lock must not stay held");
+    }
+
+    // STOP ROUTINE LOAD unregisters the job while it holds the job's write lock, and a rollback of one of the job's
+    // transactions waits in beforeAborted for that lock. The abort then goes through for a job that is no longer
+    // registered, and the lock that its beforeAborted took must still be released.
+    @Test
+    public void testAbortReleasesLockOfRoutineLoadJobUnregisteredMeanwhile() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20107);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+        ReentrantReadWriteLock jobLock = Deencapsulation.getField(job, "lock");
+        AtomicReference<Throwable> abortError = new AtomicReference<>();
+        Thread rollback = new Thread(() -> {
+            try {
+                dbTxnMgr.abortTransaction(txnId, "rollback", null);
+            } catch (Throwable t) {
+                abortError.set(t);
+            }
+        }, "rollback-of-stopping-job");
+
+        jobLock.writeLock().lock();
+        try {
+            rollback.start();
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (!jobLock.hasQueuedThread(rollback)) {
+                assertTrue(System.currentTimeMillis() < deadline, "the rollback must wait for the job's lock");
+                Thread.sleep(10);
+            }
+            // what STOP ROUTINE LOAD does under the job's lock when the job reaches a final state
+            masterTransMgr.getCallbackFactory().removeCallback(job.getId());
+        } finally {
+            jobLock.writeLock().unlock();
+        }
+        rollback.join(10_000L);
+
+        assertFalse(rollback.isAlive(), "the rollback must finish");
+        assertNull(abortError.get(), "the abort must go through");
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "afterAborted does not run for an unregistered job");
+    }
+
+    // The job's beforeAborted locks the job, then another callback of the same transaction refuses the abort in its
+    // beforeAborted. The abort fails before afterAborted, so the job's lock must already be released, and the
+    // transaction, which stays as it was, must not be counted as failed.
+    @Test
+    public void testRefusingBeforeOfAnotherCallbackReleasesRoutineLoadJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20108);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+        long refusingCallbackId = 20109;
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(refusingCallbackId);
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return refusingCallbackId;
+            }
+
+            @Override
+            public void beforeAborted(TransactionState txnState) throws TransactionException {
+                throw new TransactionException("abort refused");
+            }
+        });
+
+        long failedTxns = MetricRepo.COUNTER_TXN_FAILED.getValueLeader();
+
+        assertThrows(TransactionException.class, () -> dbTxnMgr.abortTransaction(txnId, "rollback", null));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARE, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "the abort did not happen");
+        assertEquals(failedTxns, MetricRepo.COUNTER_TXN_FAILED.getValueLeader().longValue(),
+                "a refused abort does not count a failed transaction");
+    }
+
+    // Two other callbacks of the same transaction fail in afterAborted, with the same exception, before the job's turn
+    // comes. The job's afterAborted must still run and release the job's lock.
+    @Test
+    public void testFailingAfterOfOtherCallbacksStillReleasesRoutineLoadJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20110);
+        IllegalStateException sharedFailure = new IllegalStateException("callback failed");
+        long firstFailingCallbackId = 20111;
+        long secondFailingCallbackId = 20113;
+        addCallbackFailingInAfterAborted(firstFailingCallbackId, sharedFailure);
+        addCallbackFailingInAfterAborted(secondFailingCallbackId, sharedFailure);
+        // The transaction is begun with the failing callbacks first, so the job's callback comes after them.
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "job_lock_label_" + job.getId(), null,
+                transactionSource, TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, firstFailingCallbackId,
+                Config.stream_load_default_timeout_second);
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(secondFailingCallbackId);
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(job.getId());
+        KafkaTaskInfo task = new KafkaTaskInfo(UUID.randomUUID(), job, 10000, 0, Map.of(0, 100L), 60000);
+        Deencapsulation.setField(task, "txnId", txnId);
+        Deencapsulation.setField(job, "routineLoadTaskInfoList", Lists.newArrayList(task));
+
+        dbTxnMgr.abortTransaction(txnId, "rollback", null);
+
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "abortedTaskNum"), "the job's afterAborted ran");
+    }
+
+    // A stream load begins its transaction before it registers its task as the transaction's callback, so a rollback
+    // by label can look for the callback before it exists. A callback registered while the abort is written to the
+    // edit log must still get afterAborted, as it did when the callbacks were looked up by id.
+    @Test
+    public void testCallbackRegisteredDuringAbortGetsAfterAborted() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long lateCallbackId = 20112;
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "late_callback_label", null,
+                transactionSource, TransactionState.LoadJobSourceType.FRONTEND_STREAMING, lateCallbackId,
+                Config.stream_load_default_timeout_second);
+        AtomicInteger afterAbortedCalls = new AtomicInteger(0);
+        TxnStateChangeCallback lateCallback = new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return lateCallbackId;
+            }
+
+            @Override
+            public void afterAborted(TransactionState txnState, String txnStatusChangeReason) {
+                afterAbortedCalls.incrementAndGet();
+            }
+        };
+        EditLog spyEditLog = spy(masterGlobalStateMgr.getEditLog());
+        doAnswer(invocation -> {
+            masterTransMgr.getCallbackFactory().addCallback(lateCallback);
+            return invocation.callRealMethod();
+        }).when(spyEditLog).logInsertTransactionState(any(TransactionState.class), any());
+        EditLog originalEditLog = replaceDatabaseTransactionMgrEditLog(dbTxnMgr, spyEditLog);
+        try {
+            dbTxnMgr.abortTransaction(txnId, "cancelled by label", null);
+        } finally {
+            replaceDatabaseTransactionMgrEditLog(dbTxnMgr, originalEditLog);
+        }
+
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(1, afterAbortedCalls.get(), "the callback registered during the abort gets afterAborted");
+    }
+
+    private void addCallbackFailingInAfterAborted(long callbackId, RuntimeException failure) {
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return callbackId;
+            }
+
+            @Override
+            public void afterAborted(TransactionState txnState, String txnStatusChangeReason) {
+                throw failure;
+            }
+        });
+    }
+
+    private KafkaRoutineLoadJob addRoutineLoadJob(long jobId) {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(jobId, "job_lock_" + jobId, GlobalStateMgrTestUtil.testDbId1,
+                GlobalStateMgrTestUtil.testTableId1, "broker:9092", "topic");
+        masterTransMgr.getCallbackFactory().addCallback(job);
+        return job;
+    }
+
+    // Begins a transaction for the job and gives the job one task on it, as the task scheduler does.
+    private long beginRoutineLoadTaskTxn(KafkaRoutineLoadJob job, UUID taskId) throws Exception {
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "job_lock_label_" + job.getId(), null,
+                transactionSource, TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, job.getId(),
+                Config.stream_load_default_timeout_second);
+        KafkaTaskInfo task = new KafkaTaskInfo(taskId, job, 10000, 0, Map.of(0, 100L), 60000);
+        Deencapsulation.setField(task, "txnId", txnId);
+        Deencapsulation.setField(job, "routineLoadTaskInfoList", Lists.newArrayList(task));
+        return txnId;
+    }
+
+    private static RLTaskTxnCommitAttachment routineLoadAttachment(KafkaRoutineLoadJob job, UUID taskId) {
+        return new RLTaskTxnCommitAttachment(emptyKafkaRoutineLoadAttachment(job.getId(), taskId, 0));
+    }
+
+    private static void assertJobLockFree(KafkaRoutineLoadJob job) {
+        ReentrantReadWriteLock lock = Deencapsulation.getField(job, "lock");
+        assertFalse(lock.isWriteLocked(), "the routine load job's write lock must not stay held");
+    }
+
+    private static long routineLoadTaskCount(KafkaRoutineLoadJob job, String counterField) {
+        Long count = Deencapsulation.getField(job, counterField);
+        return count;
+    }
+
+    // Runs action while writing a transaction state to the edit log fails, and checks that it fails with that error.
+    private void assertFailsOnTxnEditLogWrite(DatabaseTransactionMgr dbTxnMgr, Executable action) {
+        EditLog spyEditLog = spy(masterGlobalStateMgr.getEditLog());
+        doThrow(new RuntimeException("EditLog write failed"))
+                .when(spyEditLog).logInsertTransactionState(any(TransactionState.class), any());
+        EditLog originalEditLog = replaceDatabaseTransactionMgrEditLog(dbTxnMgr, spyEditLog);
+        try {
+            assertEditLogWriteFailed(assertThrows(RuntimeException.class, action));
+        } finally {
+            replaceDatabaseTransactionMgrEditLog(dbTxnMgr, originalEditLog);
+        }
     }
 
     @Test

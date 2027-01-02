@@ -41,6 +41,7 @@ import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -92,8 +93,14 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
                                                    Function<List<ScalarOperator>, ScalarOperator> cb) {
         Preconditions.checkArgument(call.getArguments().size() == 1);
         ScalarOperator arg0 = call.getChild(0);
+        // The elements of a cast are not those of the array under it, so it is only unwrapped when that makes no
+        // difference, e.g. cast([] as ARRAY<BOOLEAN>). An explicit cast that is still here was left for the BE.
         if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator) {
-            arg0 = call.getChild(0).getChild(0);
+            if (arg0.getChild(0).getChildren().stream().allMatch(ScalarOperator::isConstantNull)) {
+                arg0 = arg0.getChild(0);
+            } else if (((CastOperator) arg0).isImplicit()) {
+                arg0 = visitCastOperator((CastOperator) arg0, new ScalarOperatorRewriteContext());
+            }
         }
         if (arg0.isConstantNull()) {
             return Optional.of(ConstantOperator.createNull(arg0.getType()));
@@ -162,6 +169,15 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
         }
     }
 
+    // The BE sums the integers up to BIGINT as BIGINT, adding them as their own type would overflow
+    private static ConstantOperator widenToBigint(ConstantOperator elem) {
+        Type type = elem.getType();
+        if (!type.isBoolean() && (!type.isFixedPointType() || type.isLargeIntType())) {
+            return elem;
+        }
+        return elem.castTo(IntegerType.BIGINT).orElseThrow(IllegalArgumentException::new);
+    }
+
     private Optional<ScalarOperator> constArraySum(CallOperator call) {
         BinaryOperator<ConstantOperator> add = (lhs, rhs) -> {
             String opName = ArithmeticExpr.Operator.ADD.getName();
@@ -184,7 +200,7 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             }
         };
         return arrayUnaryFun(call, (elements) -> elements.stream().filter(elem -> !elem.isConstantNull())
-                .map(elem -> (ConstantOperator) elem).reduce(add).orElse(ConstantOperator.NULL));
+                .map(elem -> widenToBigint((ConstantOperator) elem)).reduce(add).orElse(ConstantOperator.NULL));
     }
 
     private Optional<ScalarOperator> constArrayMinMax(CallOperator call, boolean lessThan) {
@@ -286,6 +302,7 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
                 .add("map_keys")
                 .add("map_values")
                 .add("map_from_arrays")
+                .add("map_from_entries")
                 .add("distinct_map_keys")
                 .add("cardinality")
                 .add("tokenize")
@@ -338,6 +355,13 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
         Optional<ScalarOperator> mayBeConstant = tryToProcessConstantArrayFunctions(call);
         if (mayBeConstant.isPresent()) {
             return mayBeConstant.get();
+        }
+
+        // A strict UDF is NULL when any argument is. This also lets a predicate on it
+        // reject NULL, e.g. to turn an outer join into an inner join.
+        if (call.getFunction() != null && call.getFunction().isUdf()
+                && call.getFunction().isStrict() && hasNull(call.getChildren())) {
+            return ConstantOperator.createNull(call.getType());
         }
 
         if (notAllConstant(call.getChildren())) {
@@ -445,9 +469,12 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             }
             Type arrayElemType = ((ArrayType) operator.getType()).getItemType();
             ScalarOperatorRewriteContext subContext = new ScalarOperatorRewriteContext();
-            // Element adaptation is not an explicit scalar CHAR cast; preserve the BE array-cast semantics.
+            // Element adaptation is not an explicit scalar CHAR cast; preserve the BE array-cast semantics. A DECIMAL
+            // element of an explicit cast is checked against its precision, as the BE does.
+            boolean implicitElements = operator.isImplicit() || !arrayElemType.isDecimalV3();
             List<ScalarOperator> newArguments = arg0.getChildren().stream()
-                    .map(arg -> visitCastOperator(new CastOperator(arrayElemType, arg, true), subContext))
+                    .map(arg -> visitCastOperator(new CastOperator(arrayElemType, arg, implicitElements,
+                            operator.keepsDecimalOverflow()), subContext))
                     .collect(Collectors.toList());
             if (newArguments.stream().allMatch(arg -> arg != null && arg.isConstantRef())) {
                 return new ArrayOperator(operator.getType(), operator.isNullable(), newArguments);
@@ -467,6 +494,9 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Fold cast constant error: " + operator + ", " + child.toString());
             }
+            return operator;
+        } else if (operator.keepsDecimalOverflow() && result.get().isNull()) {
+            // The BE does not make an overflow NULL
             return operator;
         } else {
             return result.get();

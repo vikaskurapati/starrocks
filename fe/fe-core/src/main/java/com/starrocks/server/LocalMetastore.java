@@ -134,6 +134,7 @@ import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.StorageInfo;
 import com.starrocks.listener.LoadJobMVListener;
+import com.starrocks.load.PartitionUtils;
 import com.starrocks.load.pipe.PipeManager;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
@@ -178,11 +179,21 @@ import com.starrocks.persist.ReplicaPersistInfo;
 import com.starrocks.persist.SetReplicaStatusOperationLog;
 import com.starrocks.persist.TableInfo;
 import com.starrocks.persist.TruncateTableInfo;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.DatabasePB;
+import com.starrocks.persist.proto.LocalMetastorePB;
+import com.starrocks.persist.proto.PartitionEntryPB;
+import com.starrocks.persist.proto.TableEntryPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.ShowResultSet;
@@ -280,6 +291,7 @@ import org.apache.logging.log4j.Logger;
 import org.threeten.extra.PeriodDuration;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -628,8 +640,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 idToDb.put(db.getId(), db);
                 Locker locker = new Locker();
                 locker.lockDatabase(db.getId(), LockType.WRITE);
-                db.setExist(true);
-                locker.unLockDatabase(db.getId(), LockType.WRITE);
+                try {
+                    db.setExist(true);
+                    resolveRecoveredSyncMvDefinitions(db);
+                } finally {
+                    locker.unLockDatabase(db.getId(), LockType.WRITE);
+                }
 
                 try {
                     recoverMvTasks(db);
@@ -735,8 +751,25 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
 
         // add db to globalStateMgr
         replayCreateDb(db);
+        Locker locker = new Locker();
+        locker.lockDatabase(db.getId(), LockType.WRITE);
+        try {
+            resolveRecoveredSyncMvDefinitions(db);
+        } finally {
+            locker.unLockDatabase(db.getId(), LockType.WRITE);
+        }
 
         LOG.info("replay recover db[{}], name: {}", dbId, db.getOriginName());
+    }
+
+    // The synchronous MVs of a recovered database resolve once the database is registered again, as they find
+    // their database by id.
+    private static void resolveRecoveredSyncMvDefinitions(Database db) {
+        for (Table table : db.getTables()) {
+            if (table instanceof OlapTable olapTable) {
+                olapTable.resolveSyncMvDefinitions();
+            }
+        }
     }
 
     public void alterDatabaseQuota(AlterDatabaseQuotaStmt stmt) throws DdlException {
@@ -1676,30 +1709,32 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             return;
         }
 
-        // check committed txns
-        for (String partitionName : existPartitions) {
-            if (!isTempPartition) {
-                Partition partition = olapTable.getPartition(partitionName);
-                if (!clause.isForceDrop()) {
-                    if (partition != null) {
-                        if (stateMgr.getGlobalTransactionMgr()
-                                .existCommittedTxns(db.getId(), olapTable.getId(), partition.getId())) {
-                            throw new DdlException(
-                                    "There are still some transactions in the COMMITTED state waiting to be completed." +
-                                            " The partition [" + partitionName +
-                                            "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
-                                            " please use \"DROP PARTITION <partition> FORCE\".");
-                        }
-                        // A tablet split or merge reserves its publish version without registering a transaction,
-                        // so the check above cannot see it, and a recovered partition would sit below that version.
-                        for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                            if (stateMgr.getTabletReshardJobMgr()
-                                    .isPhysicalPartitionReshardingLocked(olapTable, physicalPartition.getId())) {
-                                throw new DdlException("A tablet split or merge is in progress on the partition [" +
-                                        partitionName + "]. Wait until it completes, or use " +
-                                        "\"DROP PARTITION <partition> FORCE\" to drop it forcibly (cannot be recovered).");
-                            }
-                        }
+        if (!isTempPartition && !clause.isForceDrop()) {
+            List<Partition> partitions = new ArrayList<>(existPartitions.size());
+            for (String partitionName : existPartitions) {
+                partitions.add(olapTable.getPartition(partitionName));
+            }
+            // A partition dropped without FORCE can be recovered. A committed load has already taken a version of the
+            // partition, and its publish may skip the partition while the partition is dropped. The recovered partition
+            // would then miss that version, or have it visible without the data of the load.
+            Set<Long> partitionIdsWithCommittedTxn =
+                    PartitionUtils.getPartitionsWithCommittedNotVisibleTxn(dbId, tableId, partitions);
+            for (Partition partition : partitions) {
+                if (partitionIdsWithCommittedTxn.contains(partition.getId())) {
+                    throw new DdlException(
+                            "There are still some transactions in the COMMITTED state waiting to be completed." +
+                                    " The partition [" + partition.getName() +
+                                    "] cannot be dropped. If you want to forcibly drop(cannot be recovered)," +
+                                    " please use \"DROP PARTITION <partition> FORCE\".");
+                }
+                // A tablet split or merge reserves its publish version without registering a transaction,
+                // so the check above cannot see it, and a recovered partition would sit below that version.
+                for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                    if (stateMgr.getTabletReshardJobMgr()
+                            .isPhysicalPartitionReshardingLocked(olapTable, physicalPartition.getId())) {
+                        throw new DdlException("A tablet split or merge is in progress on the partition [" +
+                                partition.getName() + "]. Wait until it completes, or use " +
+                                "\"DROP PARTITION <partition> FORCE\" to drop it forcibly (cannot be recovered).");
                     }
                 }
             }
@@ -2391,6 +2426,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         // anything to roll back.
         boolean journaled = false;
         boolean createFinished = false;
+        // Set when another table with this name is already registered, with or without IF NOT EXISTS. The table
+        // built for this request is then deleted in the outer finally, after the database lock is released.
+        boolean cleanupRejectedTable = false;
         try {
             try {
                 if (!db.isExist()) {
@@ -2398,16 +2436,19 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 }
 
                 if (db.isTableExist(table)) {
+                    // The table is deleted in the outer finally, after the lock is released, because for an OlapTable
+                    // TabletTaskExecutor.deleteAllReplicas() can be slow due to batching and sleeping. For a lake
+                    // table, the recycle bin deletes the shards later, in the background.
+                    // See: https://github.com/StarRocks/starrocks/issues/85718
+                    cleanupRejectedTable = true;
                     if (!isSetIfNotExists) {
-                        table.delete(db.getId(), false);
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
                     } else {
                         LOG.info("Create table[{}] which already exists", table.getName());
-                        return;
                     }
+                    return;
                 }
-
                 // NOTE: The table metadata has been prepared. From the journal record below onwards a
                 // failure is no longer free -- it has to be rolled back, see rollbackJournaledCreate.
                 LOG.info("Successfully create table: {}-{}, in database: {}-{}",
@@ -2449,7 +2490,14 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         db.getFullName(), table.getName(), table.getId());
             }
         } finally {
-            if (journaled && !createFinished) {
+            if (cleanupRejectedTable) {
+                try {
+                    table.delete(db.getId(), false);
+                } catch (Exception e) {
+                    LOG.warn("Failed to clean up rejected table {}.{}, tableId: {}", db.getFullName(), table.getName(),
+                            table.getId(), e);
+                }
+            } else if (journaled && !createFinished) {
                 rollbackJournaledCreate(db, table);
             }
         }
@@ -2515,7 +2563,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 if (table.isTemporaryTable()) {
                     TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
                     UUID sessionId = ((OlapTable) table).getSessionId();
-                    temporaryTableMgr.addTemporaryTable(sessionId, db.getId(), table.getName(), table.getId());
+                    temporaryTableMgr.addLoadedTemporaryTable(sessionId, db.getId(), table.getName(), table.getId());
                 }
             } finally {
                 locker.unLockDatabase(db.getId(), LockType.WRITE);
@@ -2921,14 +2969,15 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 table = db.unprotectDropTemporaryTable(tableId, isForceDrop, true);
                 UUID sessionId = ((OlapTable) table).getSessionId();
                 TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
-                temporaryTableMgr.dropTemporaryTable(sessionId, db.getId(), table.getName());
+                temporaryTableMgr.dropTemporaryTable(sessionId, db.getId(), table.getName(), tableId);
             } else {
                 table = db.unprotectDropTable(tableId, isForceDrop, true);
             }
         } finally {
             locker.unLockDatabase(db.getId(), LockType.WRITE);
         }
-        if (table != null && isForceDrop) {
+        // A temporary table is deleted on every drop, forced or not, as on the leader (Database#dropTemporaryTable).
+        if (table != null && (isForceDrop || table.isTemporaryTable())) {
             table.delete(db.getId(), true);
         }
     }
@@ -4568,6 +4617,18 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         appliers.add(() -> table.setEnableStatisticAutoCollect(enable));
     }
 
+    private void alterEnableTabletWriteLog(OlapTable table,
+                                           Map<String, String> properties,
+                                           List<Runnable> appliers) throws DdlException {
+        if (!table.isCloudNativeTable()) {
+            throw new DdlException("Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                    " can only be set for cloud native tables");
+        }
+        boolean enable = PropertyAnalyzer.analyzeBooleanPropStrictly(properties,
+                PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, false);
+        appliers.add(() -> table.setEnableTabletWriteLog(enable));
+    }
+
     private void alterCloudNativeFastSchemaEvolutionV2(OlapTable table,
                                                        Map<String, String> properties,
                                                        List<Runnable> appliers) {
@@ -4772,6 +4833,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
             alterEnableStatisticAutoCollect(table, properties, appliers);
+        }
+        if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            alterEnableTabletWriteLog(table, properties, appliers);
         }
         if (propertiesToPersist.containsKey(PropertyAnalyzer.PROPERTIES_CLOUD_NATIVE_FAST_SCHEMA_EVOLUTION_V2)) {
             alterCloudNativeFastSchemaEvolutionV2(table, properties, appliers);
@@ -6346,10 +6410,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
     public void load(SRMetaBlockReader reader) throws IOException, SRMetaBlockException, SRMetaBlockEOFException {
         reader.readCollection(Database.class, db -> {
             reader.readCollection(Table.class, db::registerTableUnlocked);
-
-            idToDb.put(db.getId(), db);
-            fullNameToDb.put(db.getFullName(), db);
-            stateMgr.getGlobalTransactionMgr().addDatabaseTransactionMgr(db.getId());
+            registerDatabase(db);
         });
 
         AutoIncrementInfo autoIncrementInfo = reader.readJson(AutoIncrementInfo.class);
@@ -6360,8 +6421,181 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             tableIdToIncrementId.put(tableId, id);
         }
 
+        finishLoad();
+    }
+
+    /**
+     * Image v3: three flat sections instead of the nested v2 block. The DB section carries the manager message
+     * (the auto-increment map) and one entry per database without its tables, the TABLE section one entry per
+     * table without its partitions, the PARTITION section one entry per partition (temporary ones included) with
+     * the whole physical-partition subtree. The reader attaches each entry to its parent by id.
+     */
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        // Don't write system db meta
+        List<Database> databases = idToDb.entrySet().stream()
+                .filter(entry -> entry.getKey() > NEXT_ID_INIT_VALUE)
+                .map(Map.Entry::getValue)
+                .collect(Collectors.toList());
+        // One snapshot of each database's tables serves both the TABLE and the PARTITION pass, so every partition
+        // entry has its table entry.
+        Map<Long, List<Table>> tablesByDb = new HashMap<>();
+        for (Database database : databases) {
+            tablesByDb.put(database.getId(), database.getTables());
+        }
+
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.LOCAL_METASTORE_DB)) {
+            writer.writeManager(LocalMetastorePB.newBuilder()
+                    .putAllTableIdToIncrementId(ProtoMaps.withoutNullValues(tableIdToIncrementId)).build());
+            for (Database database : databases) {
+                writer.writeEntry(database.toProto());
+            }
+        }
+
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.LOCAL_METASTORE_TABLE)) {
+            for (Database database : databases) {
+                for (Table table : tablesByDb.get(database.getId())) {
+                    writer.writeEntry(TableEntryPB.newBuilder()
+                            .setDbId(database.getId())
+                            .setTable(table.toProto())
+                            .build());
+                }
+            }
+        }
+
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.LOCAL_METASTORE_PARTITION)) {
+            for (Database database : databases) {
+                for (Table table : tablesByDb.get(database.getId())) {
+                    if (!(table instanceof OlapTable)) {
+                        continue;
+                    }
+                    OlapTable olapTable = (OlapTable) table;
+                    for (Partition partition : olapTable.getPartitions()) {
+                        writer.writeEntry(PartitionEntryPB.newBuilder()
+                                .setTableId(olapTable.getId())
+                                .setTemp(false)
+                                .setPartition(partition.toProto())
+                                .build());
+                    }
+                    for (Partition partition : olapTable.getTempPartitions()) {
+                        writer.writeEntry(PartitionEntryPB.newBuilder()
+                                .setTableId(olapTable.getId())
+                                .setTemp(true)
+                                .setPartition(partition.toProto())
+                                .build());
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The image v3 sections of this manager, in the order the reader must load them: databases, then tables
+     * (attached to their database), then partitions (attached to their table). The PARTITION loader ends with the
+     * post-load steps shared with the v2 load.
+     */
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        Map<Long, OlapTable> olapTables = Maps.newHashMap();
+        return List.of(
+                Pair.<SectionId, SectionLoader>create(SectionId.LOCAL_METASTORE_DB, this::loadDbSection),
+                Pair.<SectionId, SectionLoader>create(SectionId.LOCAL_METASTORE_TABLE,
+                        reader -> loadTableSection(reader, olapTables)),
+                Pair.<SectionId, SectionLoader>create(SectionId.LOCAL_METASTORE_PARTITION,
+                        reader -> loadPartitionSection(reader, olapTables)));
+    }
+
+    private void loadDbSection(SectionReader reader) throws IOException {
+        LocalMetastorePB pb = reader.readManager(LocalMetastorePB.parser());
+        tableIdToIncrementId.putAll(pb.getTableIdToIncrementIdMap());
+        reader.readEntries(DatabasePB.parser(), entry -> registerDatabase(Database.fromProto(entry)));
+    }
+
+    private void loadTableSection(SectionReader reader, Map<Long, OlapTable> olapTables) throws IOException {
+        try {
+            reader.readEntries(TableEntryPB.parser(), entry -> {
+                LoadedTable loaded = loadedTableFromProto(entry);
+                Database db = idToDb.get(loaded.dbId);
+                if (db == null) {
+                    throw new IllegalStateException("table " + loaded.table.getId() + " refers to unknown database "
+                            + loaded.dbId);
+                }
+                db.registerTableUnlocked(loaded.table);
+                if (loaded.table instanceof OlapTable) {
+                    olapTables.put(loaded.table.getId(), (OlapTable) loaded.table);
+                }
+            });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    private void loadPartitionSection(SectionReader reader, Map<Long, OlapTable> olapTables) throws IOException {
+        reader.readEntries(PartitionEntryPB.parser(), entry -> {
+            LoadedPartition loaded = loadedPartitionFromProto(entry);
+            OlapTable table = olapTables.get(loaded.tableId);
+            if (table == null) {
+                throw new IllegalStateException("partition " + loaded.partition.getId()
+                        + " refers to unknown table " + loaded.tableId);
+            }
+            if (loaded.temp) {
+                table.addTempPartition(loaded.partition);
+            } else {
+                table.addPartitionForImageLoad(loaded.partition);
+            }
+        });
+        finishLoad();
+    }
+
+    private static LoadedTable loadedTableFromProto(TableEntryPB entry) {
+        Preconditions.checkArgument(entry.hasTable(), "missing table definition in database %s", entry.getDbId());
+        try {
+            return new LoadedTable(entry.getDbId(), Table.fromProto(entry.getTable()));
+        } catch (IllegalArgumentException e) {
+            LOG.error("Cannot restore image table {} ({}) in database {}", entry.getTable().getCore().getName(),
+                    entry.getTable().getCore().getId(), entry.getDbId(), e);
+            throw e;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static LoadedPartition loadedPartitionFromProto(PartitionEntryPB entry) {
+        Preconditions.checkArgument(entry.hasPartition() && !entry.getPartition().getName().isEmpty(),
+                "missing partition or partition name in table %s", entry.getTableId());
+        return new LoadedPartition(entry.getTableId(), entry.getTemp(), Partition.fromProto(entry.getPartition()));
+    }
+
+    private static final class LoadedTable {
+        private final long dbId;
+        private final Table table;
+
+        private LoadedTable(long dbId, Table table) {
+            this.dbId = dbId;
+            this.table = table;
+        }
+    }
+
+    private static final class LoadedPartition {
+        private final long tableId;
+        private final boolean temp;
+        private final Partition partition;
+
+        private LoadedPartition(long tableId, boolean temp, Partition partition) {
+            this.tableId = tableId;
+            this.temp = temp;
+            this.partition = partition;
+        }
+    }
+
+    private void registerDatabase(Database db) {
+        idToDb.put(db.getId(), db);
+        fullNameToDb.put(db.getFullName(), db);
+        stateMgr.getGlobalTransactionMgr().addDatabaseTransactionMgr(db.getId());
+    }
+
+    /** The post-load steps shared by the v2 and v3 image loads. */
+    private void finishLoad() {
         recreateTabletInvertIndex();
-        GlobalStateMgr.getCurrentState().getEsRepository().loadTableFromCatalog();
+        stateMgr.getEsRepository().loadTableFromCatalog();
     }
 
     @Override

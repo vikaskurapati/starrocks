@@ -38,11 +38,13 @@
 #include <fmt/core.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/string/slice.h"
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "column/column_access_path.h"
@@ -51,6 +53,7 @@
 #include "common/bloom_filter.h"
 #include "common/config_rowset_fwd.h"
 #include "common/logging.h"
+#include "gutil/casts.h"
 #include "gutil/strings/split.h"
 #include "gutil/strings/substitute.h"
 #include "platform/key_cache.h"
@@ -58,6 +61,7 @@
 #include "runtime/runtime_env.h"
 #include "segment_iterator.h"
 #include "segment_options.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/rowset/cast_column_iterator.h"
 #include "storage/rowset/column_reader.h"
@@ -69,6 +73,7 @@
 #include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/utils.h"
+#include "storage_primitive/column_expr_predicate.h"
 
 bvar::Adder<int> g_open_segments;    // NOLINT
 bvar::Adder<int> g_open_segments_io; // NOLINT
@@ -377,11 +382,14 @@ struct SegmentZoneMapPruner {
     const SegmentReadOptions& read_options;
 };
 
+bool Segment::pruned_by_segment_zone_map(const SegmentReadOptions& read_options) {
+    return config::enable_index_segment_level_zonemap_filter &&
+           read_options.pred_tree_for_zone_map.visit(SegmentZoneMapPruner{this, read_options});
+}
+
 Status Segment::_prune_by_segment_zone_map(const SegmentReadOptions& read_options) {
     SCOPED_RAW_TIMER(&read_options.stats->segment_zone_map_filter_ns);
-    const auto pruned = config::enable_index_segment_level_zonemap_filter &&
-                        read_options.pred_tree_for_zone_map.visit(SegmentZoneMapPruner{this, read_options});
-    if (pruned) {
+    if (pruned_by_segment_zone_map(read_options)) {
         if (read_options.is_first_split_of_segment) {
             read_options.stats->segment_stats_filtered += num_rows();
         }
@@ -415,14 +423,33 @@ StatusOr<ChunkIteratorPtr> Segment::new_reusable_iterator(const Schema& iterator
                                          reusable_slot);
 }
 
+bool Segment::can_use_builtin_inverted_index(const TabletIndex& index,
+                                             const std::vector<const ColumnPredicate*>& predicates) {
+    const auto parser = get_parser_string_from_properties(index.index_properties());
+    if (get_inverted_index_parser_type_from_string(parser) == InvertedIndexParserType::PARSER_NONE) {
+        return true;
+    }
+    // A tokenized dictionary contains terms, so it cannot answer whole-value predicates.
+    return std::any_of(predicates.begin(), predicates.end(), [](const ColumnPredicate* pred) {
+        return pred->type() == PredicateType::kExpr && down_cast<const ColumnExprPredicate*>(pred)->is_match_expr();
+    });
+}
+
 Status Segment::new_inverted_index_iterator(uint32_t ucid, InvertedIndexIterator** iter, const SegmentReadOptions& opts,
-                                            const IndexReadOptions& index_opt) {
+                                            const IndexReadOptions& index_opt,
+                                            const std::vector<const ColumnPredicate*>& predicates) {
     auto column_reader_iter = _column_readers.find(ucid);
 
     if (column_reader_iter != _column_readers.end()) {
         std::shared_ptr<TabletIndex> index_meta;
         RETURN_IF_ERROR(_tablet_schema->get_indexes_for_column(ucid, GIN, index_meta));
         if (index_meta.get() != nullptr) {
+            // Creating an iterator loads its roots synchronously, even if evaluation would skip the predicate.
+            if (!predicates.empty() && is_builtin_inverted_index(*index_meta) &&
+                !Segment::can_use_builtin_inverted_index(*index_meta, predicates)) {
+                *iter = nullptr;
+                return Status::OK();
+            }
             return column_reader_iter->second->new_inverted_index_iterator(index_meta, iter, opts, index_opt);
         }
     }
@@ -463,6 +490,7 @@ StatusOr<std::unique_ptr<RandomAccessFile>> Segment::new_segment_read_file(const
 }
 
 Status Segment::_load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats) {
+    TEST_SYNC_POINT_CALLBACK("Segment::_load_index", const_cast<std::string*>(&_segment_file_info.path));
     // read and parse short key index page
     RandomAccessFileOptions file_opts{.skip_fill_local_cache = !lake_io_opts.fill_data_cache,
                                       .buffer_size = lake_io_opts.buffer_size};
@@ -478,6 +506,7 @@ Status Segment::_load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatist
 
     PageReadOptions opts;
     opts.use_page_cache = lake_io_opts.use_page_cache;
+    opts.page_cache_kind = PageCacheKind::INDEX;
     opts.read_file = read_file.get();
     opts.page_pointer = _short_key_index_page;
     opts.codec = nullptr; // short key index page uses NO_COMPRESSION for now
@@ -519,7 +548,12 @@ Status Segment::_create_column_readers(SegmentFooterPB* footer) {
         if (!res.ok()) {
             return res.status();
         }
-        _column_readers.emplace(column.unique_id(), std::move(res).value());
+        auto [it, inserted] = _column_readers.emplace(column.unique_id(), std::move(res).value());
+        if (inserted) {
+            // From here on the reader reports every change of its mem_usage() through
+            // add_column_reader_mem_usage(), so this is the only time it is measured whole.
+            add_column_reader_mem_usage(static_cast<int64_t>(it->second->mem_usage()));
+        }
     }
     return Status::OK();
 }
@@ -595,8 +629,8 @@ StatusOr<std::unique_ptr<ColumnIterator>> Segment::new_column_iterator_or_defaul
     } else {
         const TypeInfoPtr& type_info = get_type_info(column);
         auto default_value_iter = std::make_unique<DefaultValueColumnIterator>(
-                column.has_default_value(), column.default_value(), column.is_nullable(), type_info, column.length(),
-                num_rows(), path);
+                column.old_rows_read_default(), column.default_value(), column.is_nullable(), type_info,
+                column.length(), num_rows(), path);
         return default_value_iter;
     }
 }
@@ -612,11 +646,18 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     auto full_path = access_path->linear_path();
     auto [col_name, field_name] = JsonFlatPath::split_path(full_path);
 
-    int32_t source_uid = extended_info->source_column_uid;
-    int32_t source_index = _tablet_schema->field_index(source_uid);
-    if (source_index < 0 || static_cast<size_t>(source_index) >= _tablet_schema->num_columns()) {
-        // The root column does not exist in this segment (e.g., added by schema change later).
-        // Fall back to column default/nullability.
+    int32_t source_id = extended_info->source_column_uid;
+    int32_t source_index = _tablet_schema->field_index(source_id);
+    const bool missing_root = source_index < 0 || static_cast<size_t>(source_index) >= _tablet_schema->num_columns();
+    if (missing_root || !_column_readers.contains(source_id)) {
+        // A normalized historical segment can use the current schema without physically storing a newly
+        // added nullable JSON root. Keep rejecting unexpected missing readers for other definitions.
+        if (!missing_root) {
+            const auto& root = _tablet_schema->column(static_cast<size_t>(source_index));
+            RETURN_IF(root.type() != TYPE_JSON || !root.is_nullable() ||
+                              (root.has_default_value() && root.default_value() != "NULL"),
+                      Status::RuntimeError(fmt::format("unknown root column: {}", source_id)));
+        }
         const TypeInfoPtr& type_info = get_type_info(column);
         auto default_iter = std::make_unique<DefaultValueColumnIterator>(column.has_default_value(),
                                                                          column.default_value(), column.is_nullable(),
@@ -624,19 +665,19 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
         VLOG(2) << "root column '" << col_name << "' not found in segment, return default for path: " << full_path;
         return default_iter;
     }
-    RETURN_IF(access_path == nullptr, Status::InvalidArgument("access path is null for extended column"));
-
-    auto source_id = _tablet_schema->column(static_cast<size_t>(source_index)).unique_id();
     auto& leaf_type = access_path->leaf_value_type();
-    RETURN_IF(!_column_readers.contains(source_id),
-              Status::RuntimeError(fmt::format("unknown root column: {}", source_id)));
 
     // Check if it's a sub-column of FlatJSON
     // case 1: it's not a FlatJSON
     // case 2: it's a FlatJSON, but it's not a flatten column in the FlatJSON
+    // Only the user paths are matched by name here. The internal "nulls" and "remain" sub-columns
+    // share this list, and a user JSON key may legitimately be called "nulls" or "remain" -- matching
+    // those by name reads the null flags, or the whole remain object, in place of the user's value.
     auto sub_readers = _column_readers[source_id]->sub_readers();
+    auto [user_sub_begin, user_sub_end] = _column_readers[source_id]->user_sub_reader_range();
     if (sub_readers) {
-        for (auto& sub_reader : *sub_readers) {
+        for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+            auto& sub_reader = (*sub_readers)[i];
             if (field_name == sub_reader->name()) {
                 auto source_iter = std::make_unique<ScalarColumnIterator>(sub_reader.get());
                 LogicalType reader_type = sub_reader.get()->column_type();
@@ -677,14 +718,55 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     bool has_flatten_descendant = false;
     if (sub_readers) {
         const std::string prefix = std::string(field_name) + ".";
-        for (auto& sub_reader : *sub_readers) {
-            if (std::string_view(sub_reader->name()).starts_with(prefix)) {
+        for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+            if (std::string_view((*sub_readers)[i]->name()).starts_with(prefix)) {
                 has_flatten_descendant = true;
                 break;
             }
         }
     }
-    if (column_reader->is_flat_json() && !may_contains && !has_flatten_descendant) {
+    // The opposite shape: an ANCESTOR of the requested path is itself stored as a JSON sub-column
+    // (e.g. sub-column "a" of type JSON while "a.b.d" is asked for). The flattener stores a node as
+    // a JSON sub-column whenever the node carries both object and scalar values in the segment
+    // (JsonPathDeriver::_dfs_finalize), so one row with `{"a": 1}` alongside rows with
+    // `{"a":{"b":{"d":2}}}` -- or a compaction that merges segments of differing shapes -- collapses
+    // the whole subtree into the "a" sub-column. Its descendants then live INSIDE that sub-column,
+    // not in remain, so the remain bloom filter (which only ever learns the direct children of the
+    // collapsed node) misses the leaf name and the field is wrongly reported as absent. The value is
+    // intact on disk and HyperJsonTransformer already knows how to flatten a target out of a shorter
+    // source path, so hand the read to the iterator below instead of short-circuiting to NULL.
+    bool has_json_ancestor_subcolumn = false;
+    if (sub_readers) {
+        // Walk the requested path level by level so the comparison lands on path-segment boundaries:
+        // "a" must not be taken as an ancestor of "ab" or of "a.b" spelled as the single quoted key
+        // `"a.b"`. A flat sub-column name is always a '.'-join of separator-free keys (a key carrying
+        // the separator is never extracted, see JsonPathDeriver::_dfs_finalize), so once a level key
+        // contains a '.', neither it nor anything below it can name one.
+        std::string ancestor;
+        std::string_view rest = field_name;
+        while (!has_json_ancestor_subcolumn) {
+            auto [key, next] = JsonFlatPath::split_path(rest);
+            if (next.empty() || key.find('.') != std::string_view::npos) {
+                // `key` is the requested leaf itself (not an ancestor), or is unaddressable
+                break;
+            }
+            if (!ancestor.empty()) {
+                ancestor.push_back('.');
+            }
+            ancestor.append(key);
+            for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+                const auto& sub_reader = (*sub_readers)[i];
+                // Only a JSON ancestor can still hold the descendant. A scalar one (every row's "a"
+                // is a number) genuinely has no "a.b.d", and NULL is the right answer for it.
+                if (sub_reader->column_type() == TYPE_JSON && sub_reader->name() == ancestor) {
+                    has_json_ancestor_subcolumn = true;
+                    break;
+                }
+            }
+            rest = next;
+        }
+    }
+    if (column_reader->is_flat_json() && !may_contains && !has_flatten_descendant && !has_json_ancestor_subcolumn) {
         // create an iterator always return NULL for fields that don't exist in this segment
         auto default_null_iter = std::make_unique<DefaultValueColumnIterator>(false, "", true, get_type_info(column),
                                                                               column.length(), num_rows());
@@ -767,12 +849,11 @@ Status Segment::get_short_key_index(std::vector<std::string>* sk_index_values) {
 }
 
 size_t Segment::_column_index_mem_usage() const {
-    size_t size = 0;
-    for (auto& r : _column_readers) {
-        auto& reader = r.second;
-        size += reader->mem_usage();
-    }
-    return size;
+    // Kept current by the column readers instead of walked: a walk costs one call per column, and
+    // mem_usage() runs every time an iterator init loads an index of this segment (in a vertical
+    // compaction, once per column group and segment) and every time a compaction re-measures its held
+    // input segments.
+    return static_cast<size_t>(std::max<int64_t>(0, _column_readers_mem_usage.load(std::memory_order_relaxed)));
 }
 
 void Segment::turn_off_batch_update_cache_size() {

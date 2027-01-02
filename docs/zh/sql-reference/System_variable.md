@@ -192,8 +192,9 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **数据类型**：long
 * **取值范围**：[0, 9223372036854775807]
 * **作用域**：Session、Global
+* **引入版本**：v4.2.0
 
-支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置，无需重启。策略说明和示例参见 [减少 AI 输入行数](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows)。
+支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置，无需重启。策略说明和示例参见 [减少 AI 输入行数](sql-functions/ai-functions/ai_functions.mdx#减少-ai-输入行数)。
 
 ### ann_params
 
@@ -201,6 +202,13 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **默认值**：`""`
 * **数据类型**：String
 * **作用域**：Session
+
+### array_agg_low_cardinality_optimize
+
+* 描述：是否对低基数字符串列上的 [`array_agg`](sql-functions/array-functions/array_agg.md) 应用低基数（基于字典的）优化。仅当 `array_low_cardinality_optimize` 和 `struct_low_cardinality_optimize` 也为 `true` 时生效。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### array_low_cardinality_optimize
 
@@ -257,9 +265,9 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 ### blacklist_backup_routing
 
 * **范围**：Session
-* **描述**：在 shared-data（存算分离）模式下，若某次扫描在规划中偏好的计算节点不在本查询当前可使用的计算节点范围内（例如节点宕机或出现在主机黑名单上），则规划器需另选备份计算节点。本变量控制在该候选集合中如何挑选备份节点。`RANDOM` 在候选集中均匀随机选取。`CIRCULAR` 在按 id 排好序的节点环上、从主节点起向后寻找第一个可用候选（确定性、与旧版行为类似）。`TABLET_HASH` 对 tablet 与各候选节点计算哈希（rendezvous hashing），选取哈希值最大的节点：不可用节点上的 tablet 会均匀分散到其余节点，而同一个 tablet 在不同查询中始终落到同一个备份节点，其数据只需缓存在这一个节点上。Colocate 扫描以 Colocation Group 和分桶代替 tablet 计算哈希，同一 Group 内各表的同一分桶会选中同一个备份节点。只要各 FE 看到的候选节点相同，它们为同一 tablet 选出的备份节点也相同。导入（例如 `INSERT`）写入的 tablet 所在计算节点不可用时，同样按本变量选择备份节点。哪些节点可作为备份还受 `skip_black_list` 影响：默认会排除位于主机黑名单上的节点；`skip_black_list` 为 `true` 时，位于黑名单的节点在集群中仍属可用时，也可能被选为备份。
+* **描述**：在 shared-data（存算分离）模式下，若某次扫描在规划中偏好的计算节点不在本查询当前可使用的计算节点范围内（例如节点宕机或出现在主机黑名单上），则规划器需另选备份计算节点。本变量控制在该候选集合中如何挑选备份节点。`RANDOM` 在候选集中均匀随机选取。`CIRCULAR` 在按 id 排好序的节点环上、从主节点起向后寻找第一个可用候选（确定性、与旧版行为类似）。`TABLET_HASH` 对 tablet 与各候选节点计算哈希（rendezvous hashing），选取哈希值最大的节点：不可用节点上的 tablet 会均匀分散到其余节点，而同一个 tablet 在不同查询中始终落到同一个备份节点，其数据只需缓存在这一个节点上。Colocate 扫描以 Colocation Group 和分桶代替 tablet 计算哈希，同一 Group 内各表的同一分桶会选中同一个备份节点。只要各 FE 看到的候选节点相同，它们为同一 tablet 选出的备份节点也相同。导入（例如 `INSERT`）写入的 tablet 所在计算节点不可用时，同样按本变量选择备份节点。哪些节点可作为备份还受 `skip_black_list` 影响：默认会排除位于主机黑名单上的节点；`skip_black_list` 为 `true` 时，位于黑名单的节点在集群中仍属可用时，也可能被选为备份。v4.2.0 起默认值由 `CIRCULAR` 改为 `TABLET_HASH`。
 
-* **默认值**：`TABLET_HASH`
+* **默认值**：`TABLET_HASH`（v4.2.0 之前的版本：`CIRCULAR`）
 * **类型**：String
 * **合法取值**：`CIRCULAR`、`RANDOM`、`TABLET_HASH`
 * **引入版本**：v4.1.1
@@ -271,6 +279,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **默认值**: `1000.0`
 * **数据类型**: Double
 * **有效值**: `[1.0, 1000000.0]` 范围内的有限数值。超出此范围的值、非数值、`NaN` 和无穷大均会被拒绝。
+* **引入版本**：v4.2.0
 
 支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置。例如：
 
@@ -287,6 +296,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **单位**：字节
 * **类型**：long
 * **合法取值**：[0, 9223372036854775807]
+* **引入版本**：v4.2.0
 
 ### catalog（3.2.4 及以后）
 
@@ -371,6 +381,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **范围**: Session
 * **默认值**: `true`
 * **数据类型**: boolean
+* **引入版本**：v4.2.0
 
 ### cbo_use_correlated_predicate_estimate
 
@@ -379,6 +390,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **默认值**: `true`
 * **数据类型**: boolean
 * **引入版本**: v3.5.0
+
+### cbo_variant_path_rewrite
+
+* 描述：查询 Iceberg 表时，优化器是否将使用常量路径的 VARIANT 路径函数（例如 `get_variant_int(v, '$.a.b')`）改写为直接读取子字段（`v.a.b`），使这些读取可以利用 Shredded VARIANT 列的子字段裁剪和谓词下推。仅改写只由对象字段名组成的路径。
+* 默认值：false
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### character_set_database（global）
 
@@ -412,6 +430,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * 类型：Int
 * 引入版本：v2.5
 
+### connector_scan_use_query_mem_ratio
+
+* 描述：外表查询时 Scan 算子最多可以使用的内存占查询内存上限的比例。I/O 任务在读取文件之前，会按照估算的内存用量预留内存。如果预留失败，该 I/O 任务会等待其他 I/O 任务释放内存。对于 Parquet、ORC 的 Native Reader 以及 Paimon 的 Native Reader，无论变量 `enable_connector_adaptive_io_tasks` 是否开启，该限制都生效。对于其他 Reader，仅在该变量为 `true` 时生效。设置为 `0` 表示关闭该检查，此时 I/O 任务的并发数按照整个查询的内存上限计算。
+* 默认值：0.3
+* 类型：Double
+* 引入版本：v2.5
+
 ### connector_sink_compression_codec
 
 * 描述：用于指定写入 Hive 表或 Iceberg 表时以及使用 Files() 导出数据时的压缩算法。有效值：`uncompressed`、`snappy`、`lz4`、`zstd`、`gzip`。该参数只在以下情况生效：
@@ -421,6 +446,26 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * 默认值：uncompressed
 * 类型：String
 * 引入版本：v3.2.3
+
+### connector_sink_shuffle_mode
+
+* 描述：向 Iceberg 或 Hive 分区表写入数据前，是否按分区列对数据进行 Shuffle。Shuffle 后，每个分区的数据只由一个节点写入，从而生成更少、更大的文件。v4.2.0 起，该变量同样适用于 Hive 表。有效值：
+  * `force`：始终 Shuffle。
+  * `auto`：当预估写入的分区数不少于 500，或不少于 BE 和 CN 节点数的两倍时 Shuffle。
+  * `never`：从不 Shuffle。
+* 默认值：auto
+* 类型：String
+* 引入版本：v4.0.5
+
+### connector_sink_sort_scope
+
+* 描述：写入 Iceberg 表时，按表的排序键对数据排序的范围。仅对设置了排序键的 Iceberg 表生效。有效值：
+  * `none`：不排序。
+  * `file`：在每个文件内排序。不同文件的排序键范围互相重叠，因此按排序键过滤时无法跳过文件。
+  * `host`：每个节点对自己写入的全部数据排序，只使用 identity 转换的排序字段。同一个 writer 写入的文件之间几乎不重叠，因此按排序键过滤时可以跳过许多文件。不同节点，或同一节点的不同 writer 写入的文件仍可能重叠。CPU 和内存开销高于 `file`。
+* 默认值：file
+* 类型：String
+* 引入版本：v4.0.6
 
 ### connector_sink_target_max_file_size
 
@@ -511,7 +556,7 @@ FROM test;
 * **默认值**: `NONE`
 * **类型**: String
 * **取值范围**: `NONE`, `INVOKER`
-* **引入版本**: v4.1.1
+* **引入版本**: v4.2.0
 
 ### disable_colocate_join
 
@@ -548,6 +593,13 @@ FROM test;
 * 默认值：false
 * 引入版本：v3.4.0
 
+### dynamic_partition_prune_limit
+
+* 描述：BE 侧动态分区裁剪中单个分区的分区键取值数上限。FE 会将每个分区的分区列取值范围发送给 BE，以便 BE 在执行过程中裁剪分区。如果某个分区覆盖的分区键取值数超过该上限，FE 不会发送该分区的取值范围，BE 也不会对该分区进行动态裁剪。
+* 默认值：4096
+* 类型：Int
+* 引入版本：v4.1.1
+
 ### enable_adaptive_sink_dop
 
 * 描述：是否开启导入自适应并行度。开启后 INSERT INTO 和 Broker Load 自动设置导入并行度，保持和 `pipeline_dop` 一致。默认行为因版本而异：
@@ -555,6 +607,13 @@ FROM test;
   * v4.2.0 及更早版本：默认值为 `false`，但新部署的集群会在首次启动时将该变量的全局值设为 `true`。从 v2.4 及更早版本升级上来的集群保持 `false`。
 * 默认值：true（v4.2.0 及更早版本：false）
 * 引入版本：v2.5
+
+### enable_bounded_force_preaggregation
+
+* 描述：`force_preaggregation` 模式下的流式预聚合，在哈希表超过 128 MB 且聚合效果差、或 BE 内存紧张时，是否可以把已经部分聚合的结果发往下游并重新建立哈希表。设为 `false` 时，哈希表会一直增长到预聚合结束，分组键分散时可能导致 BE 内存不足。
+* 默认值：true
+* 数据类型：Boolean
+* 引入版本：-
 
 ### enable_bucket_aware_execution_on_lake
 
@@ -617,11 +676,18 @@ FROM test;
 - 默认值：true
 - 引入版本：v3.5.1
 
+### enable_decimal_cast_precision_check
+
+* 描述：显式 `CAST` 为 `DECIMAL(p, s)` 时是否检查精度 `p`。启用时，位数超过 `p`、但 DECIMAL 的存储类型仍能容纳的值会转换为 NULL，与超出存储类型范围的值相同；在 SQL 模式 `ERROR_IF_OVERFLOW` 下则报溢出错误。显式 CAST 中 ARRAY、MAP 或 STRUCT 内的 DECIMAL 元素同样适用。例如 `CAST('99999' AS DECIMAL(3, 0))` 和 `CAST(1234567.89 AS DECIMAL(5, 2))` 都返回 NULL。INSERT 或导入时为匹配目标列而加入的隐式转换不受影响：位数过多的值仍然无法通过该列的范围检查。设置为 `false` 时与以前一样只检查存储类型的范围，此时这类 CAST 原样返回该值。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：-
+
 ### enable_delta_lake_function_predicate_pruning
 
-* 描述：对 Delta Lake 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过分区值和文件列统计信息跳过文件，并通过 Parquet row group 的列统计信息跳过 row group。适用的函数与 `enable_iceberg_function_predicate_pruning` 相同。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 描述：对 Delta Lake 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过分区值和文件列统计信息跳过文件，并通过 Parquet row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
 * 默认值：true
-* 引入版本：v26.3
+* 引入版本：v4.2.1
 
 ### enable_distinct_agg_over_window
 
@@ -649,7 +715,13 @@ FROM test;
 
 * 描述：是否限制 Exchange Sink 在 Shuffle 时用于缓存待发送数据的内存。Exchange Sink 会为每个目标 Pipeline Driver 保留一个未填满的 Chunk，通常在 Chunk 填满后才发送；当该变量为 `true` 且一个 Driver 的这些 Chunk 占用的内存超过 BE 配置项 `exchange_sink_buffer_flush_threshold_bytes` 时，会立即发送。设置为 `false` 可在当前会话中恢复之前的行为。
 * 默认值：true
-* 引入版本：-
+* 引入版本：v4.2.0
+
+### enable_fluss_function_predicate_pruning
+
+* 描述：Fluss 表分区列上不是简单比较的谓词，是否用于裁剪分区。对日期或日期时间分区列取函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`。其他只引用分区列的确定性谓词，例如 `substr(category, 1, 1) = 'p'` 或 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
 
 ### enable_force_rule_based_mv_rewrite
 
@@ -668,6 +740,20 @@ FROM test;
 * 描述：查询时是否使用[全文倒排索引](../table_design/indexes/inverted_index.md)。
 * 默认值：true
 * 引入版本：v3.3.0
+
+### enable_global_late_materialization
+
+* 描述：是否启用全局延迟物化。启用后，对于带 LIMIT 的查询（例如 `ORDER BY ... LIMIT`），StarRocks 先只读取生成结果行所需的列，在应用 LIMIT 之后，只为剩余的行读取其他列。当查询从大表中返回少量行时，可以减少读取的数据量。v4.2.0 起默认值由 `false` 改为 `true`。
+* 默认值：true（v4.2.0 之前的版本：false）
+* 类型：Boolean
+* 引入版本：v4.1.0
+
+### enable_global_late_materialization_cost_based
+
+* 描述：全局延迟物化是否基于代价决定是否生效。启用后，全局延迟物化仅对包含 `ORDER BY ... LIMIT` 或在 Join 之上有 LIMIT 的查询生效，并且仅对预估被延迟的列大于其新增的行 ID 列的扫描生效。关闭后，全局延迟物化可以对任何带 LIMIT 的查询生效。仅当 `enable_global_late_materialization` 为 `true` 时生效。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### enable_global_runtime_filter
 
@@ -694,21 +780,45 @@ FROM test;
 
 ### enable_hive_function_predicate_pruning
 
-* 描述：对 Hive 表日期或日期时间列取函数后的谓词，是否用于裁剪分区。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而在分区列上裁剪分区，并通过 row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的日期和时间函数。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 描述：对 Hive 或 Hudi 表日期或日期时间列取函数后的谓词，是否用于裁剪分区。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而在分区列上裁剪分区，并通过 row group 的列统计信息跳过 row group。适用于 `enable_iceberg_function_predicate_pruning` 中列出的日期和时间函数。其他只引用分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
 * 默认值：true
-* 引入版本：v26.3
+* 引入版本：v4.2.1
 
 ### enable_iceberg_eq_delete_runtime_filter_pruning
 
 * 描述：是否允许 Runtime Filter 跳过 Iceberg 表的 Equality Delete 文件。仅当表从未变更过分区规格（Partition Spec），且每个分区字段都是查询所读取的 INT、DATE 或 STRING 列的 identity 转换时生效。此时，Join 在这些列上生成的 Runtime Filter 会跳过被其过滤掉的分区的 Equality Delete 文件。设置为 `false` 时会应用所有 Equality Delete 文件，例如查询报错且错误信息中提到该变量时。
 * 默认值：true
-* 引入版本：v26.2
+* 引入版本：v4.1.8
 
 ### enable_iceberg_function_predicate_pruning
 
-* 描述：对 Iceberg 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过该列的任意分区转换（`year`、`month`、`day`、`hour`、`truncate`）以及文件列统计信息跳过文件。适用于 `year()`、`to_date()`、`date()`、`date_trunc()`、使用 `'%Y-%m'` 等补零格式的 `date_format()`、`datediff()`、`weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` 及对应的 `_sub` 形式、`year() = ... AND month()/quarter() = ...`、做等值比较的 `left()`/`substr(s, 1, n)`，以及 `starts_with()`。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 描述：对 Iceberg 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过该列的任意分区转换（`year`、`month`、`day`、`hour`、`truncate`）以及文件列统计信息跳过文件。适用于 `year()`、`to_date()`、`date()`、`date_trunc()`、使用 `'%Y-%m'` 等补零格式的 `date_format()`、`datediff()`、`weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` 及对应的 `_sub` 形式、`year() = ... AND month()/quarter() = ...`、做等值比较的 `left()`/`substr(s, 1, n)`，以及 `starts_with()`。对于 Iceberg 文件裁剪，还支持将 INT 或 BIGINT 列上的 `CAST(from_unixtime(column) AS DATETIME)` 与 DATETIME 常量进行 `=`、`<`、`<=`、`>` 或 `>=` 比较，但要求会话时区具有固定偏移量，例如 UTC 或 `+05:30`。具有历史偏移变化的命名时区、输入类型转换及带格式或时区参数的重载仍使用行级过滤。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
 * 默认值：true
-* 引入版本：v26.2
+* 引入版本：v4.2.1
+
+### enable_iceberg_metadata_count
+
+* **范围**: Session
+* **描述**: 已废弃，设置后不生效。保留该变量仅为了让已有的 `SET` 语句仍能执行成功。Iceberg 扫描总是只从表级元数据计算行数，在规划查询时不读取 snapshot 的 manifest entry。计数使用 FE 在后台为最新 snapshot 构建的分区汇总（见 FE 参数 `connector_metadata_summary_*`）；汇总就绪前使用 snapshot 的 manifest list。每个分区谓词要么由计数应用（每个分区或 manifest 都被整体保留、整体排除，或者对分区源列上的范围谓词部分保留并按范围估算），要么计数完全不使用它，交给优化器估算。在分区汇总上计数时扣除存活数据文件的 deletion vector；position delete 和 equality delete 文件不扣除。列的值分布来自 ANALYZE 统计信息；没有 ANALYZE 时只使用表版本记录的 NDV（identity 分区值、Puffin NDV）。增量读和带 LIMIT 的扫描不使用该计数；它们以及计数无法回答的扫描使用 ANALYZE 统计信息，没有则使用 manifest list 的行数。
+* **默认值**: `true`
+* **数据类型**: boolean
+* **引入版本**: -
+
+### enable_iceberg_parallel_scan_planning
+
+* **范围**: Session
+* **描述**: 一条查询包含多个 Iceberg 扫描时，是否在向 BE 下发第一批 scan range 之前，同时启动所有扫描的文件规划。关闭时，每个扫描轮到自己时才开始规划文件，各扫描的规划时间会累加。带 equality delete 文件的表的扫描，以及不分批下发 scan range 的扫描，不受影响。
+* **默认值**: `true`
+* **数据类型**: boolean
+* **引入版本**: -
+
+### enable_iceberg_write_distribution_mode
+
+* **范围**: Session
+* **描述**: Iceberg 表的属性 `write.distribution-mode` 为 `range` 时，INSERT 是否遵循该属性。如果表的排序字段全部使用 identity 转换，且 `connector_sink_sort_scope` 为 `file`，INSERT 会按 `connector_sink_sort_scope` 为 `host` 的方式写入。如果 `connector_sink_shuffle_mode` 同时为 `auto`，还会按分区列对数据进行 Shuffle，除非预估只写入一个分区。带 LIMIT 子句的 INSERT 不受影响。与只在文件内排序相比，写入会使用更多 CPU 和内存，写分区表时耗时可能更长。
+* **默认值**: `false`
+* **数据类型**: boolean
+* **引入版本**: -
 
 ### enable_incremental_mv
 
@@ -720,7 +830,7 @@ FROM test;
 
 ### enable_insert_partial_update
 
-* **描述**：是否为主键表的 INSERT 语句启用部分更新（Partial Update）。当设置为 `true`（默认）时，如果 INSERT 语句只指定了部分列（少于表中所有非生成列），系统会执行部分更新，即仅更新指定列，并保留其他列的现有值。当设置为 `false` 时，系统会对未指定的列使用默认值，而不是保留已有值。此功能特别适用于对主键表的特定列进行更新，而不影响其他列的值。如果目标分区从未有任何事务提交过数据，就不存在需要保留的已有值，此时 INSERT 会作为普通插入执行，未指定的列填充默认值，跳过部分更新的处理。这只在未指定的列都能这样填充（可为空或有默认值，且不是 AUTO_INCREMENT 列）时生效，INSERT OVERWRITE 和显式事务（`BEGIN ... COMMIT`）内的 INSERT 不适用，仍按部分更新执行。如果有其他写入抢先提交到了这些分区，该 INSERT 会自动重新规划并按部分更新再执行一次。
+* **描述**：是否为主键表的 INSERT 语句启用部分更新（Partial Update）。当设置为 `true`（默认）时，如果 INSERT 语句只指定了部分列（少于表中所有非生成列），系统会执行部分更新，即仅更新指定列，并保留其他列的现有值。当设置为 `false` 时，系统会对未指定的列使用默认值，而不是保留已有值。此功能特别适用于对主键表的特定列进行更新，而不影响其他列的值。自 v4.2.1 起，如果目标分区从未有任何事务提交过数据，就不存在需要保留的已有值，此时 INSERT 会作为普通插入执行，未指定的列填充默认值，跳过部分更新的处理。这只在未指定的列都能这样填充（可为空或有默认值，且不是 AUTO_INCREMENT 列）时生效，INSERT OVERWRITE 和显式事务（`BEGIN ... COMMIT`）内的 INSERT 不适用，仍按部分更新执行。如果有其他写入抢先提交到了这些分区，该 INSERT 会自动重新规划并按部分更新再执行一次。
 * **默认值**：true
 * **引入版本**：v3.3.20、v3.4.9、v3.5.8、v4.0.2
 
@@ -778,6 +888,12 @@ FROM test;
 * 类型：Boolean
 * 引入版本：v3.3.0
 
+### enable_list_partition_expression_pruning
+
+* 描述：对使用 List 分区的 StarRocks 内表，分区列表达式上的谓词是否用于裁剪分区。只引用分区列的确定性谓词，例如 `concat(y, m) = '202609'` 或 `p % 2 = 0`，会代入每个分区的值求值，只有确定不满足时才跳过该分区。如果分区在所引用的列上包含多个值，则不会跳过该分区。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
+
 ### enable_load_profile
 
 * **作用域**: Session
@@ -796,6 +912,13 @@ FROM test;
 * **默认值**: `true`
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
+
+### enable_low_cardinality_optimize_for_union_all
+
+* 描述：是否对 UNION ALL 应用低基数优化。启用后，StarRocks 会合并 UNION ALL 各输入中低基数字符串列的全局字典，使 UNION ALL 的输出列保持字典编码。如果合并后的字典超过 FE 配置项 `low_cardinality_threshold` 设置的阈值，则不合并。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### enable_materialized_view_agg_pushdown_rewrite
 
@@ -849,6 +972,12 @@ FROM test;
 * **默认值**: `false`
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
+
+### enable_paimon_function_predicate_pruning
+
+* 描述：对 Paimon 表列取函数后的谓词，是否用于裁剪数据。对日期或日期时间列取函数、或对字符串列取前缀函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，由 Paimon 据此跳过分区和文件。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。其他只引用字符串、整数或日期类型分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区的 split。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 默认值：true
+* 引入版本：v26.3
 
 ### enable_parallel_merge
 
@@ -989,7 +1118,7 @@ FROM test;
 ### enable_runtime_adaptive_dop
 
 * **范围**: Session
-* **描述**: 当为某个 Session 启用此功能时，Planner 和 Fragment Builder 会标记支持运行时自适应 DOP 的 Pipeline-capable Fragment，使其在运行时使用自适应并行度。此选项仅在 `enable_pipeline_engine` 为 true 且未开启 Spill 时生效：`enable_spill` 为 true，或语句自身开启了 Spill（例如在 `enable_connector_sink_spill` 开启时写入 Iceberg、Hive 或 FILES() 表）时，不会使用运行时自适应 DOP。启用后，Fragment 在计划构建期间会使用自适应并行度：Join 的 Probe 可能会等待所有 Build 阶段完成（这与 `group_execution` 行为冲突），启用运行时自适应 DOP 会禁用 Pipeline 级别的 Multi-Partitioned Runtime Filter。该参数会记录在 Query Profile 中，并且可以在每个会话中切换。
+* **描述**: 当为某个 Session 启用此功能时，Planner 和 Fragment Builder 会标记支持运行时自适应 DOP 的 Pipeline-capable Fragment，使其在运行时使用自适应并行度。此选项仅在 `enable_pipeline_engine` 为 true 且（自 v4.2.1 起）未开启 Spill 时生效：`enable_spill` 为 true，或语句自身开启了 Spill（例如在 `enable_connector_sink_spill` 开启时写入 Iceberg、Hive 或 FILES() 表）时，不会使用运行时自适应 DOP。启用后，Fragment 在计划构建期间会使用自适应并行度：Join 的 Probe 可能会等待所有 Build 阶段完成（这与 `group_execution` 行为冲突），启用运行时自适应 DOP 会禁用 Pipeline 级别的 Multi-Partitioned Runtime Filter。该参数会记录在 Query Profile 中，并且可以在每个会话中切换。
 * **默认值**: `false`
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
@@ -1000,7 +1129,7 @@ FROM test;
 * **描述**: FE 是否在把外表扫描的数据文件的 scan range 发给 BE 之前，跳过被 join runtime filter 排除的文件。外表的 scan range 分批下发。当 broadcast join 的 runtime filter 到达扫描时，BE 在某一批的返回中把该 filter 的最小值和最大值报告给 FE，FE 跳过之后各批中该列取值（来自 identity 分区值或文件的列上下界）与之不重叠的文件。只跳过没有任何值能通过该 filter 的文件，所以查询结果不变。适用于 Iceberg 表的整数、DATE、DATETIME 和字符串（VARCHAR）列。把 `enable_dynamic_prune_scan_range` 设为 `false` 也会关闭它。
 * **默认值**: `true`
 * **数据类型**: boolean
-* **引入版本**: -
+* **引入版本**: v4.2.1
 
 ### enable_scan_datacache
 
@@ -1014,6 +1143,13 @@ FROM test;
 * 默认值：false
 * 引入版本：v3.2.3
 
+### enable_sleep_function
+
+* **作用范围**：Session，Global
+* **描述**：`sleep()` 是否真正休眠。设为 `false` 时，`sleep(n)` 立即返回原本的结果（`true`；参数为 `NULL` 时返回 `NULL`），不再休眠。`WHERE` 子句中的 `sleep()` 会逐行执行并在整个查询期间占住扫描线程。为防止经由应用注入的 SQL 卡住所有 BE 的扫描线程，管理员可以执行 `SET GLOBAL enable_sleep_function = false`。与其他全局变量一样，新值只对当前会话和后续新建的会话生效。执行 [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) 可以让已有连接（例如应用连接池中的连接）也使用新值。已在运行的语句不受影响。
+* **默认值**：`true`
+* **类型**：Boolean
+
 ### enable_sort_aggregate
 
 * 描述：是否开启 sorted streaming 聚合。`true` 表示开启 sorted streaming 聚合功能，对流中的数据进行排序。
@@ -1026,7 +1162,7 @@ FROM test;
 * 默认值：false
 * 引入版本：v3.0
 
-启用聚合落盘时，MAP 或包含 MAP 的 ARRAY/STRUCT 等不可排序的分组键会自动使用基于哈希分区的 partitionwise 落盘，即使 `spill_partitionwise_agg` 为 `false`。可排序的分组键仍遵循该设置。
+自 v4.2.1 起，启用聚合落盘时，MAP 或包含 MAP 的 ARRAY/STRUCT 等不可排序的分组键会自动使用基于哈希分区的 partitionwise 落盘，即使 `spill_partitionwise_agg` 为 `false`。可排序的分组键仍遵循该设置。
 
 ### enable_spill_to_remote_storage
 
@@ -1075,7 +1211,7 @@ FROM test;
 
 * 描述: Scan 是否自动启用 TopN Runtime Filter（RF）背压。当一个 TopN/流式构建的 RF（来自 `ORDER BY ... LIMIT` 查询，或聚合 in-filter）作用于某个 Scan 时,背压会在该 RF 真正到达之前,将 Scan 的预读 IO 任务数钳制到较小的值,避免大量并发读取超出(非并发感知的)行预算、在 RF 生效前就淹没下游聚合。该机制对 shared-nothing（OLAP）和 shared-data（湖仓/connector）Scan 均生效。设为 `false` 时,Scan 仅在 FE 的 `topn_filter_back_pressure_mode` 开启时才启用背压。
 * 默认值: true
-* 引入版本: v4.1
+* 引入版本: v4.2.0
 
 以下变量用于调节背压行为,仅在 `enable_topn_filter_back_pressure` 为 `true` 时生效:
 
@@ -1101,12 +1237,20 @@ FROM test;
 * **数据类型**: boolean
 * **引入版本**: v3.2.4
 
+### enable_union_child_subfield_pushdown
+
+* **描述**：允许优化器在 UNION 上方没有待下推子字段表达式时，仍遍历各分支并下推分支内部的 JSON 或复杂类型子字段表达式。例如，分支中位于 JOIN 上方的 JSON 提取表达式因此可以形成扫描访问路径。需要启用相应的子字段裁剪优化。设为 `false` 仅恢复此次分支遍历优化之前的行为，不会关闭已有的从 UNION 上方向下推送子字段表达式的优化，也不会影响不含 UNION 的查询。可通过 `EXPLAIN VERBOSE` 中的 `ColumnAccessPath` 或 `ExtendedColumnAccessPath` 查看选中的路径。
+* **默认值**：`true`
+* **数据类型**：Boolean
+* **作用域**：Session
+
 ### enable_vector_index_refine
 
 * **描述**：是否基于原始向量重新计算量化向量索引返回候选项的精确距离，并重新排序。该变量适用于 IVFPQ 以及使用 `sq4`、`sq8` 或 `pq` 量化器的 HNSW 索引；对未量化的 HNSW 索引（`quantizer = flat`）无效。开启后可以提高结果准确性，但会增加 I/O 和计算开销。可以通过 `EXPLAIN` 中的 `Refine: ON/OFF` 确认是否生效。
 * **默认值**：`false`
 * **数据类型**：Boolean
 * **作用域**：Session
+* **引入版本**：v4.2.0
 
 ### enable_view_based_mv_rewrite
 
@@ -1156,6 +1300,20 @@ FROM test;
 * SHOW PROC;
 
   转发到 Leader 可以查看 Leader FE 元数据中存储的相关 PROC 的信息。主要用于元数据比对。部分 PROC 路径（如 `/transactions` 和 `/routine_loads`）无论该参数如何设置，始终会转发到 Leader FE。
+
+### global_late_materialization_max_fetch_ops
+
+* 描述：全局延迟物化在一个查询计划中最多可添加的 Fetch 算子数。Fetch 算子按行 ID 读取被延迟的列。达到该上限后，其余被延迟的列改由扫描直接读取。
+* 默认值：4
+* 类型：Int
+* 引入版本：v4.2.0
+
+### global_late_materialization_max_limit
+
+* 描述：全局延迟物化的 LIMIT 阈值。被延迟的列只在 LIMIT 小于该值的算子之上读取，因此最多只需为该数量的行读取这些列。如果查询中没有 LIMIT 小于该值的算子，则不延迟读取这些列。
+* 默认值：4096
+* 类型：Int
+* 引入版本：v4.2.0
 
 ### group_concat_max_len
 
@@ -1280,20 +1438,10 @@ FROM test;
 * 取值为 `-1` 表示记录所有过滤掉的数据行。
 * 取值为大于 0 的正整数（比如 `n`）表示每个 BE 节点上最多可以记录 `n` 条过滤掉的数据行。
 
-### low_cardinality_optimize_on_lake
-
-* 默认值：true
-* 类型：Boolean
-* 单位：-
-* 描述：是否在数据湖查询中启用低基数优化。有效值：
-  * `true`（默认）：在数据湖查询中启用低基数优化。
-  * `false`: 在数据湖查询中禁用低基数优化。
-* 引入版本：v3.5.0
-
 ### low_cardinality_optimize_v2
 
 * **作用域**: Session
-* **描述**: 会话级变量，用于选择优化器应用哪种低基数（low-cardinality）优化重写。为 `true` 时，优化器将尝试由 `LowCardinalityRewriteRule` 实现的新版 Skew Join V2 重写（使用 `DecodeCollector` / `DecodeRewriter` 对低基数 VARCHAR 列进行编码/解码）。为 `false` 时，优化器回退到由 `AddDecodeNodeForDictStringRule` 实现的旧版重写。执行任一重写还需要 `enableLowCardinalityOptimize` 被启用；如果 `enableLowCardinalityOptimize` 被禁用，则不执行任何低基数重写。该变量在优化器的树重写路径中被检查以选择合适的转换。
+* **描述**: 已废弃，设置后不生效。旧版低基数重写（`AddDecodeNodeForDictStringRule`）已删除，开启 `cbo_enable_low_cardinality_optimize` 时优化器始终使用 `LowCardinalityRewriteRule`。保留该变量仅为了让已有的 `SET` 语句仍能执行成功。
 * **默认值**: `true`
 * **数据类型**: boolean
 * **引入版本**: v3.3.0, v3.4.0, v3.5.0
@@ -1396,9 +1544,16 @@ FROM test;
 * 默认值：3000
 * 单位：毫秒
 
+### ngram_search_support_utf8
+
+* 描述：[`ngram_search`](sql-functions/string-functions/ngram_search.md) 和 `ngram_search_case_insensitive` 是否按 UTF-8 字符（而非字节）计算 n-gram。如需正确计算中文、西里尔文等非 ASCII 文本的相似度，请设为 `true`。
+* 默认值：false
+* 类型：Boolean
+* 引入版本：v4.2.0
+
 ### one_tablet_opt_max_tablet_rows
 
-* 描述：按 Tablet 大小控制单 Tablet 优化。当查询被裁剪到单个 Tablet 时，StarRocks 可将聚合合并为一阶段并在单个节点上汇聚结果，从而跳过 Shuffle。这对小 Tablet 很高效，但当 Tablet 很大时会把整个查询串行化到单个节点上。如果所选单个 Tablet 的行数超过该阈值，则禁用该优化，改用常规的分布式（Shuffle）计划。设置为 `-1` 可禁用该门控，无论 Tablet 大小都始终应用单 Tablet 优化。
+* 描述：当查询只扫描一个 Tablet 时，StarRocks 可以执行一阶段聚合并直接返回结果，省去 Shuffle。如果该 Tablet 的行数超过此阈值，StarRocks 通常使用分布式计划。对于按范围分布的表，如果范围键和排序键的首列相同，StarRocks 会根据该列的直方图估算所选范围的行数。估算行数不超过 1,048,576 行且不超过此阈值时，仍可采用单 Tablet 优化。没有可用的直方图时，StarRocks 使用整个 Tablet 的行数进行判断。设为 `-1` 可关闭行数检查。
 * 默认值：10000000
 * 类型：Long
 * 引入版本：v4.2
@@ -1424,7 +1579,7 @@ FROM test;
   * `distributed`：使用与 `auto` 相同的分布式求值路径，索引发现、校验、执行、结果收集或 bitmap 应用出错时，将错误返回给调用者。没有符合条件的索引谓词时，使用普通数据规划，并关闭 SDK 自动索引求值。
 * 默认值：auto
 * 类型：String
-* 引入版本：v4.2
+* 引入版本：v4.2.1
 * 限制：分布式求值适用于 main 分支上 data evolution 表的快照查询，要求索引键的 schema 兼容且索引完整覆盖数据。最多 4096 个索引分片，每个分片最多返回 1 MiB 序列化 bitmap。FE 收集预算最多为查询内存限制的八分之一，上限 64 MiB，并对序列化字节数和候选行数实施保守限制。覆盖范围、预算、行过滤和列脱敏检查可能拒绝分布式求值。`auto` 遇到这些错误会规划不使用 Global Index 裁剪的普通数据扫描，`distributed` 会将错误返回给调用者。查询被取消、外层超时预算耗尽或回退扫描失败时停止规划。
 * 诊断：External Trace 包括 `PaimonGlobalIndex.Mode`、`PaimonGlobalIndex.Evaluate`、`PaimonGlobalIndex.ValidateCoverage`、`PaimonGlobalIndex.Result` 和 `PaimonGlobalIndex.Fallback`。开启 metadata profile 后，可查看原生 scanner 的索引打开、求值、序列化耗时、序列化字节数以及文件系统 I/O 计数。
 
@@ -1506,7 +1661,7 @@ FROM test;
 
 ### pipeline_sink_dop
 
-* 描述：用于向 Iceberg 表、Hive 表导入数据以及通过 INSERT INTO FILES() 导出数据的 Sink 并行数量。该参数用于调整这些导入作业的并发性。默认值为 0，即系统自适应调整并行度。您也可以将此变量设置为大于 0 的值。
+* 描述：用于向 Iceberg 表、Hive 表导入数据、通过 UPDATE 和 MERGE INTO 更新 Iceberg 表以及通过 INSERT INTO FILES() 导出数据的 Sink 并行数量。该参数用于调整这些作业的并发性。默认值为 0，即系统自适应调整并行度。您也可以将此变量设置为大于 0 的值。`pipeline_dop` 不会限制这些 Sink 的并行度，但此变量为 0 时，不按分区分发数据的 UPDATE 和 MERGE INTO（例如更新非分区 Iceberg 表）例外。如需限制并行度，请设置此变量。
 * 默认值：0
 * 类型：Int
 
@@ -1523,12 +1678,12 @@ FROM test;
   * `auto`：系统自动选择方案。
   * `local`：由 FE 在本地解析 Iceberg manifest 文件，并在解析过程中将 scan range 增量下发给 BE，无需等待所有 manifest 解析完成，可降低内存占用和首包延迟。
   * `distributed`：将 manifest 解析任务分发给多个 BE 并行处理，但 FE 需等待所有 BE 返回结果后才能下发 scan range，对于 manifest 文件较多的大表，可能导致较高内存占用和较长等待时间。仅在 FE CPU 成为瓶颈且 manifest 数量极多时建议使用。
-* 默认值：local（v3.5 起由 `auto` 改为 `local`；v3.5 起增量 scan range 下发默认开启，`local` 模式在大多数场景下内存占用更低、延迟更小）
+* 默认值：local（v4.2.0 起由 `auto` 改为 `local`；v3.5 起增量 scan range 下发默认开启，`local` 模式在大多数场景下内存占用更低、延迟更小）
 * 引入版本：v3.3.3
 
 #### enable_iceberg_column_statistics
 
-* 描述：是否获取列统计信息，例如 `min`、`max`、`null count`、`row size` 和 `ndv`（如果存在 puffin 文件）。当此项设置为 `false` 时，仅收集行数信息。
+* 描述：已废弃，设置后不生效。Iceberg 扫描的统计信息不再依赖该变量：列的值分布来自 ANALYZE 统计信息和表版本记录的 NDV（见 [`enable_iceberg_metadata_count`](#enable_iceberg_metadata_count)）。保留该变量仅为了让已有的 `SET` 语句仍能执行成功。
 * 默认值：false
 * 引入版本：v3.4
 
@@ -1649,6 +1804,7 @@ FROM test;
 * 默认值：`colocate`
 * 数据类型：String
 * 有效值：`colocate`、`parallel`、`grouped`
+* **引入版本**：v4.2.1
 
 非空并行扫描必须选中至少两个逻辑分区和两个真实 Tablet，所选计算资源中必须至少有两个可用 CN。使用 DISTINCT 修饰符的聚合目前仅支持 `COUNT DISTINCT`。必须启用 Pipeline 执行，且 `parallel_fragment_exec_instance_num = 1`。并行模式会增加网络及聚合状态传输开销，并可能增加非归属节点的远程读取；不保证加速或使用全部计算节点。分区及 Tablet 裁剪保持不变。
 
@@ -1814,8 +1970,15 @@ set sql_mode = 'PIPES_AS_CONCAT,ERROR_IF_OVERFLOW,GROUP_CONCAT_LEGACY';
 用于设置多阶段聚合时，group-by 第一阶段的预聚合方式。如果第一阶段本地预聚合效果不好，则可以关闭预聚合，走流式方式，把数据简单序列化之后发出去。取值含义如下：
 
 * `auto`（默认值）：先探索本地预聚合，如果预聚合效果好，则进行本地预聚合；否则切换成流式。默认值，建议保留。
-* `force_preaggregation`: 不进行探索，直接进行本地预聚合。
+* `force_preaggregation`: 不进行探索，直接进行本地预聚合。为了限制内存使用，一个预聚合实例的哈希表超过 128 MB 后，只有在预聚合效果好到 `auto` 模式也会继续扩容时才继续扩容；否则该实例会把已经部分聚合的结果发往下游，然后重新建立哈希表。第二阶段会合并这些部分结果，因此不影响查询结果。
 * `force_streaming`: 不进行探索，直接做流式。
+
+### struct_low_cardinality_optimize
+
+* 描述：是否对 STRUCT 列中 STRING 和 `ARRAY<STRING>` 类型的字段应用低基数（基于字典的）优化。不支持嵌套 STRUCT 中的字段。`array_agg_low_cardinality_optimize` 也要求该变量为 `true`。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### system_time_zone (global)
 

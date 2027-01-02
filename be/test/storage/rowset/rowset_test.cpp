@@ -77,6 +77,7 @@
 #include "storage_primitive/chunk_iterator.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 using std::string;
 
@@ -85,6 +86,22 @@ namespace starrocks {
 static StorageEngine* k_engine = nullptr;
 
 class RowsetTest : public testing::Test {
+    const decltype(config::storage_root_path) _storage_root_path = config::storage_root_path;
+    const decltype(config::tablet_map_shard_size) _tablet_map_shard_size = config::tablet_map_shard_size;
+    const decltype(config::txn_map_shard_size) _txn_map_shard_size = config::txn_map_shard_size;
+    const decltype(config::txn_shard_size) _txn_shard_size = config::txn_shard_size;
+    const decltype(config::vertical_compaction_max_columns_per_group) _vertical_compaction_max_columns_per_group =
+            config::vertical_compaction_max_columns_per_group;
+
+public:
+    ~RowsetTest() override {
+        config::storage_root_path = _storage_root_path;
+        config::tablet_map_shard_size = _tablet_map_shard_size;
+        config::txn_map_shard_size = _txn_map_shard_size;
+        config::txn_shard_size = _txn_shard_size;
+        config::vertical_compaction_max_columns_per_group = _vertical_compaction_max_columns_per_group;
+    }
+
 protected:
     OlapReaderStatistics _stats;
 
@@ -94,7 +111,6 @@ protected:
         config::txn_shard_size = 1;
 
         static int i = 0;
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/data_test_" + std::to_string(i);
 
         ASSERT_OK(fs::remove_all(config::storage_root_path));
@@ -116,13 +132,14 @@ protected:
     }
 
     void TearDown() override {
-        k_engine->stop();
-        delete k_engine;
-        k_engine = nullptr;
+        if (k_engine != nullptr) {
+            k_engine->stop();
+            delete k_engine;
+            k_engine = nullptr;
+        }
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
     std::shared_ptr<TabletSchema> create_primary_tablet_schema() {
@@ -178,33 +195,33 @@ protected:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        k2.column_type.type = TPrimitiveType::INT;
+        k2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::INT;
+        v1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v1.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v1);
 
         TColumn v2;
         v2.column_name = "v2";
         v2.__set_is_key(false);
-        v2.column_type.type = TPrimitiveType::INT;
+        v2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v2.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v2);
 
         TColumn v3;
         v3.column_name = "v3";
         v3.__set_is_key(false);
-        v3.column_type.type = TPrimitiveType::INT;
+        v3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v3.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v3);
 
@@ -251,7 +268,6 @@ protected:
     void test_final_merge(bool has_merge_condition);
 
 private:
-    std::string _default_storage_root_path;
 };
 
 static ChunkIteratorPtr create_tablet_iterator(TabletReader& reader, Schema& schema) {
@@ -1028,7 +1044,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementTest) {
 
     std::vector<uint32_t> column_ids{3};
     ASSERT_OK(SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns));
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns));
 
     auto segment = *Segment::open(fs, FileInfo{dst_file_name}, 0, tablet_schema);
     ASSERT_EQ(segment->num_rows(), num_rows);
@@ -1094,7 +1111,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementReadErrorTest) {
     SyncPoint::GetInstance()->SetCallBack("SegmentRewriter::rewrite_auto_increment:get_next",
                                           [](void* arg) { *(Status*)arg = Status::Corruption("injected read error"); });
     auto st = SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns);
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns);
     SyncPoint::GetInstance()->ClearCallBack("SegmentRewriter::rewrite_auto_increment:get_next");
     SyncPoint::GetInstance()->DisableProcessing();
     ASSERT_FALSE(st.ok()) << "rewrite_auto_increment must not swallow a partial-segment read error";
@@ -1159,7 +1177,8 @@ TEST_F(RowsetTest, SegmentRewriterAutoIncrementRowCountMismatchTest) {
     SyncPoint::GetInstance()->SetCallBack("SegmentRewriter::rewrite_auto_increment:read_chunk",
                                           [](void* arg) { ((Chunk*)arg)->reset(); });
     auto st = SegmentRewriter::rewrite_auto_increment(file_name, dst_file_name, tablet_schema,
-                                                      auto_increment_partial_update_state, column_ids, &write_columns);
+                                                      /*flat_json_config=*/nullptr, auto_increment_partial_update_state,
+                                                      column_ids, &write_columns);
     SyncPoint::GetInstance()->ClearCallBack("SegmentRewriter::rewrite_auto_increment:read_chunk");
     SyncPoint::GetInstance()->DisableProcessing();
     ASSERT_FALSE(st.ok()) << "rewrite_auto_increment must reject a short partial-segment read";

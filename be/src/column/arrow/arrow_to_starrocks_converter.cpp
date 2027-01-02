@@ -246,6 +246,24 @@ static inline constexpr uint32_t binary_max_length = (LT == TYPE_VARCHAR || LT =
                                                              ? TypeDescriptor::MAX_VARCHAR_LENGTH
                                                              : TypeDescriptor::MAX_CHAR_LENGTH;
 
+template <LogicalType LT, typename = StringOrBinaryGuard<LT>>
+static inline size_t resolve_binary_max_length(const ArrowConvertContext* ctx) {
+    if constexpr (LT == TYPE_CHAR || LT == TYPE_VARCHAR) {
+        if (ctx != nullptr && ctx->string_max_length > 0) {
+            return ctx->string_max_length;
+        }
+    }
+    if (ctx != nullptr && ctx->current_type_length > 0) {
+        return ctx->current_type_length;
+    }
+    if constexpr (LT == TYPE_VARBINARY) {
+        if (ctx != nullptr && ctx->binary_default_max_length > 0) {
+            return ctx->binary_default_max_length;
+        }
+    }
+    return binary_max_length<LT>;
+}
+
 template <ArrowTypeId AT, LogicalType LT, bool is_nullable, bool is_strict>
 struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringOrBinaryGuard<LT>> {
     using ArrowArrayType = ArrowTypeIdToArrayType<AT>;
@@ -327,10 +345,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, BinaryATGuard<AT>, StringO
         auto concrete_array = down_cast<const ArrowArrayType*>(array);
         auto concrete_column = down_cast<ColumnType*>(column);
         auto* filter_data = (&chunk_filter->front()) + column_start_idx;
-        size_t max_length = binary_max_length<LT>;
-        if (ctx != nullptr && ctx->current_type_length > 0) {
-            max_length = ctx->current_type_length;
-        }
+        size_t max_length = resolve_binary_max_length<LT>(ctx);
 
         if constexpr (AT == ArrowTypeId::FIXED_SIZE_BINARY) {
             uint32_t width = concrete_array->byte_width();
@@ -446,10 +461,7 @@ struct ArrowConverter<AT, LT, is_nullable, is_strict, StringViewATGuard<AT>, Str
         auto* concrete_array = down_cast<const ArrowArrayType*>(array);
         auto* concrete_column = down_cast<ColumnType*>(column);
         auto* filter_data = (&chunk_filter->front()) + column_start_idx;
-        size_t max_length = binary_max_length<LT>;
-        if (ctx != nullptr && ctx->current_type_length > 0) {
-            max_length = ctx->current_type_length;
-        }
+        size_t max_length = resolve_binary_max_length<LT>(ctx);
 
         concrete_column->reserve(concrete_column->size() + num_elements);
         bool repeated = false;
@@ -1123,8 +1135,9 @@ Status null_converter(const arrow::Array* array, size_t array_start_idx, size_t 
         return Status::InvalidArgument(
                 fmt::format("The column ({}) must be nullable", current_column_name_or_null(ctx)));
     }
+    // null_data already starts at column_start_idx, as in the other converters.
     for (size_t i = 0; i < num_elements; i++) {
-        null_data[column_start_idx + i] = 1;
+        null_data[i] = 1;
     }
     column->append_default(num_elements);
     return {};

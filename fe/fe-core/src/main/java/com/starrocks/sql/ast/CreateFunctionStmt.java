@@ -34,12 +34,16 @@ public class CreateFunctionStmt extends DdlStmt {
     public static final String ISOLATION_KEY = "isolation";
     public static final String ISOLATION_SHARED = "shared";
     public static final String ISOLATION_ISOLATED = "isolated";
+    // "strict" = "true": a NULL argument makes the result NULL without calling the function (RETURNS NULL ON NULL
+    // INPUT in the SQL standard). Only for scalar UDFs; false is the default.
+    public static final String STRICT_KEY = "strict";
     // For Python UDFs: connect to this user-provided Arrow Flight worker service URL instead of
     // spawning a local worker. The user runs and isolates that worker service themselves.
     public static final String SERVICE_URL_KEY = "service_url";
     public static final String INTERMEDIATE_KEY = "intermediate";
     public static final String TYPE_STARROCKS_JAR = "StarrocksJar";
     public static final String TYPE_STARROCKS_PYTHON = "Python";
+    public static final String TYPE_STARROCKS_WASM = "Wasm";
     public static final String EVAL_METHOD_NAME = "evaluate";
     public static final String CREATE_METHOD_NAME = "create";
     public static final String DESTROY_METHOD_NAME = "destroy";

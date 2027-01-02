@@ -20,6 +20,8 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletRange;
+import com.starrocks.persist.proto.LakeTabletPB;
+import com.starrocks.persist.proto.TabletPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -144,6 +146,14 @@ public class LakeTablet extends Tablet {
     @Override
     public synchronized long getRowCountAtVersion(long version) {
         return rowCountVersion > 0 && rowCountVersion == version ? rowCount : -1L;
+    }
+
+    /**
+     * The tablet version the last collected row count and data size describe; 0 when unknown, as after an FE
+     * restart. Both writers set the data size just before this version.
+     */
+    public long getRowCountVersion() {
+        return rowCountVersion;
     }
 
     public long getMinVersion() {
@@ -301,5 +311,29 @@ public class LakeTablet extends Tablet {
 
     public long rebuildPindexVersion() {
         return rebuildPindexVersion;
+    }
+
+    @Override
+    protected void fillProtoVariant(TabletPB.Builder builder) {
+        builder.setKind(TabletPB.Kind.LAKE).setLake(LakeTabletPB.newBuilder()
+                .setDataSize(dataSize)
+                .setRowCount(rowCount)
+                .setDataSizeUpdateTime(dataSizeUpdateTime)
+                .setVectorIndexBuiltVersion(vectorIndexBuiltVersion));
+    }
+
+    public void fillFromVariantProto(LakeTabletPB pb) {
+        if (pb.hasDataSize()) {
+            dataSize = pb.getDataSize();
+        }
+        if (pb.hasRowCount()) {
+            rowCount = pb.getRowCount();
+        }
+        if (pb.hasDataSizeUpdateTime()) {
+            dataSizeUpdateTime = pb.getDataSizeUpdateTime();
+        }
+        if (pb.hasVectorIndexBuiltVersion()) {
+            vectorIndexBuiltVersion = pb.getVectorIndexBuiltVersion();
+        }
     }
 }

@@ -27,6 +27,7 @@ import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
@@ -58,6 +59,8 @@ import java.util.Set;
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
 
 public class ColumnDefAnalyzer {
+    public static final String ADDED_NATIVE_GEO_REQUIRES_NULLABLE = "Added native GEO value columns must be nullable";
+
     private static final Set<String> CHARSET_NAMES;
 
     static {
@@ -66,7 +69,31 @@ public class ColumnDefAnalyzer {
         CHARSET_NAMES.add("gbk");
     }
 
+    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType,
+                                        boolean allowAggregateOrUniqueKeys) {
+        if (!internalOlap) {
+            throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
+        }
+        if (keysType != KeysType.DUP_KEYS
+                && (!allowAggregateOrUniqueKeys || (keysType != KeysType.AGG_KEYS && keysType != KeysType.UNIQUE_KEYS))) {
+            throw new SemanticException(allowAggregateOrUniqueKeys
+                    ? "Native GEO columns require a DUPLICATE KEY, AGGREGATE KEY, or UNIQUE KEY table"
+                    : "Native GEO columns require a DUPLICATE KEY table", column.getPos());
+        }
+        if (column.isGeneratedColumn()) {
+            throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
+        }
+        ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
+        if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {
+            throw new SemanticException("Native GEO columns only support DEFAULT NULL", column.getPos());
+        }
+    }
+
     public static void analyze(ColumnDef columnDef, boolean isOlap) throws AnalysisException {
+        analyze(columnDef, isOlap, false);
+    }
+
+    static void analyze(ColumnDef columnDef, boolean isOlap, boolean allowNativeGeo) throws AnalysisException {
         final String name = columnDef.getName();
         final TypeDef typeDef = columnDef.getTypeDef();
         final Boolean isPartitionColumn = columnDef.isPartitionColumn();
@@ -129,7 +156,7 @@ public class ColumnDefAnalyzer {
             typeDef.setType(extendedPrecision(typeDef.getType(), Config.enable_legacy_compatibility_for_replication));
         }
 
-        TypeDefAnalyzer.analyze(typeDef);
+        TypeDefAnalyzer.analyze(typeDef, true, allowNativeGeo);
 
         Type type = typeDef.getType();
 

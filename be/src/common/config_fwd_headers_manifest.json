@@ -144,6 +144,7 @@
         "rpc_compress_ratio_threshold",
         "enable_rpc_compress_overflow_skip",
         "exchg_node_buffer_size_bytes",
+        "enable_exchange_eager_delivery_under_limit",
         "result_buffer_cancelled_interval_time",
         "es_scroll_keepalive",
         "es_http_timeout_ms",
@@ -164,7 +165,6 @@
         "pipeline_analytic_removable_chunk_num",
         "pipeline_analytic_enable_streaming_process",
         "pipeline_analytic_enable_removable_cumulative_process",
-        "pipeline_analytic_enable_ignore_nulls_streaming",
         "pipline_limit_max_delivery",
         "jdbc_connection_pool_size",
         "jdbc_minimum_idle_connections",
@@ -180,6 +180,7 @@
         "spill_read_buffer_min_bytes",
         "mem_limited_chunk_queue_block_size",
         "enable_spill_sort_events",
+        "enable_spill_delayed_low_memory_mode",
         "exec_state_report_max_threads",
         "priority_exec_state_report_max_threads",
         "report_exec_rpc_request_retry_num",
@@ -187,6 +188,8 @@
         "local_exchange_buffer_mem_limit_per_driver",
         "local_exchange_buffer_mem_limit_by_consumer_dop",
         "streaming_agg_limited_memory_size",
+        "streaming_agg_auto_grow_max_bytes",
+        "enable_distinct_agg_output_new_keys",
         "partition_hash_join_probe_limit_size",
         "streaming_agg_chunk_buffer_size",
         "agg_hash_map_prefetch_dist",
@@ -418,7 +421,9 @@
         "python_worker_reuse",
         "python_worker_expire_time_sec",
         "python_worker_max_per_driver",
-        "python_udf_rpc_timeout_ms"
+        "python_udf_rpc_timeout_ms",
+        "wasm_udf_max_memory_mb",
+        "wasm_udf_call_timeout_ms"
       ]
     },
     {
@@ -466,6 +471,7 @@
         "send_channel_buffer_limit",
         "enable_http_stream_load_limit",
         "enable_stream_load_verbose_log",
+        "enable_flexible_partial_update",
         "enable_load_spill",
         "load_spill_max_chunk_bytes",
         "load_spill_max_merge_bytes",
@@ -534,6 +540,8 @@
         "max_scan_key_num",
         "max_pushdown_conditions_per_column",
         "enable_check_string_lengths",
+        "enable_check_char_bytes_after_nul",
+        "enable_simd_csv",
         "late_materialization_ratio",
         "metric_late_materialization_ratio",
         "pre_aggregate_factor",
@@ -595,6 +603,8 @@
         "be_port",
         "brpc_port",
         "brpc_max_connections_per_server",
+        "brpc_stub_selection_policy",
+        "brpc_max_stubs_per_exchange_channel",
         "brpc_stub_expire_s",
         "brpc_failed_channel_reset_interval_s",
         "enable_resolve_hostname_to_ip_in_load_error_url",
@@ -659,6 +669,7 @@
         "aws_sdk_enable_compliant_rfc3986_encoding",
         "enable_poco_client_for_aws_sdk",
         "enable_object_storage_fast_retry",
+        "enable_object_storage_shared_dns_cache",
         "object_storage_fast_retry_put_timeout_ms",
         "object_storage_fast_retry_put_short_attempts",
         "object_storage_fast_retry_put_max_bytes",
@@ -667,7 +678,8 @@
         "object_storage_fast_retry_get_idle_ms",
         "object_storage_fast_retry_get_short_attempts",
         "object_storage_fast_retry_get_max_bytes",
-        "object_storage_fast_retry_budget_percent"
+        "object_storage_fast_retry_budget_percent",
+        "object_storage_fast_retry_budget_max_tokens"
       ]
     },
     {
@@ -753,6 +765,8 @@
         "remote_read_load_weight",
         "remote_read_compaction_weight",
         "remote_read_background_weight",
+        "remote_read_prefetch_weight",
+        "remote_read_max_queued",
         "remote_prefetch_window_blocks",
         "remote_read_skip_contended_cache_writes"
       ]
@@ -824,7 +838,10 @@
         "enable_lake_compaction_use_partial_segments",
         "enable_lake_compaction_range_split",
         "lake_compaction_chunk_size",
-        "lake_compaction_hold_input_segments"
+        "lake_compaction_hold_input_segments",
+        "enable_compaction_parallel_merge_init",
+        "compaction_parallel_merge_init_threads",
+        "compaction_parallel_merge_init_pool_threads"
       ]
     },
     {
@@ -838,12 +855,16 @@
         "update_compaction_per_tablet_min_interval_seconds",
         "partial_update_memory_limit_per_worker",
         "pk_vector_chunk_size",
+        "lake_pk_column_mode_spill_min_source_segments",
+        "lake_pk_column_mode_spill_buffer_bytes",
         "pk_index_eager_build_threshold_bytes",
         "pk_index_del_sst_min_rows",
         "pk_index_parallel_compaction_threadpool_max_threads",
         "pk_index_parallel_compaction_threadpool_size",
         "pk_index_parallel_compaction_task_split_threshold_bytes",
         "pk_index_target_file_size",
+        "pk_index_large_sstable_bloom_filter_bits_per_key",
+        "enable_pk_index_sstable_index_block_prefix_compression",
         "pk_index_compaction_score_ratio",
         "pk_index_early_sst_compaction_threshold",
         "pk_index_parallel_execution_min_rows",
@@ -941,6 +962,7 @@
         "enable_index_bloom_filter",
         "enable_index_bitmap_filter",
         "apply_del_vec_after_all_index_filter",
+        "enable_roaring_container_walk",
         "rf_sample_rows",
         "rf_sample_ratio",
         "rf_branchless_ratio"

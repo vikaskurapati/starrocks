@@ -55,11 +55,19 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.GlobalTransactionMgrPB;
+import com.starrocks.persist.proto.TransactionStatePB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.thrift.TUniqueId;
@@ -79,6 +87,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongFunction;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
@@ -143,9 +153,38 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         }
     }
 
+    // Registers a state whose id the caller has drawn. BEGIN uses beginExplicitTransaction, which draws the id under
+    // the lock; see there for why.
     public void addTransactionState(long txnId, ExplicitTxnState explicitTxnState) {
         synchronized (explicitTxnStateLock) {
             explicitTxnStateMap.put(txnId, explicitTxnState);
+        }
+    }
+
+    /**
+     * Begin an explicit transaction: draw its id and register its state in one critical section, after checking that
+     * its label is not in use when {@code checkLabel} is set.
+     *
+     * <p>Drawing the id under {@code explicitTxnStateLock} is what makes {@link #getOldestExplicitTransactionBefore}
+     * exact: a watermark drawn after this id is checked only once the transaction is in {@code explicitTxnStateMap},
+     * and a transaction that is not there yet when the check runs draws an id above the watermark.
+     *
+     * @param stateFactory builds the transaction's state from its id. It runs under the lock, so it must not block.
+     * @throws LabelAlreadyUsedException if {@code checkLabel} is set and the label is already used by another
+     *                                   non-aborted transaction. In that case nothing is registered.
+     */
+    public ExplicitTxnState beginExplicitTransaction(LongFunction<TransactionState> stateFactory, boolean checkLabel)
+            throws LabelAlreadyUsedException {
+        synchronized (explicitTxnStateLock) {
+            long txnId = getTransactionIDGenerator().getNextTransactionId();
+            TransactionState transactionState = stateFactory.apply(txnId);
+            if (checkLabel) {
+                checkLabelUsedInAnyDatabase(transactionState.getLabel());
+            }
+            ExplicitTxnState explicitTxnState = new ExplicitTxnState();
+            explicitTxnState.setTransactionState(transactionState);
+            explicitTxnStateMap.put(txnId, explicitTxnState);
+            return explicitTxnState;
         }
     }
 
@@ -171,7 +210,8 @@ public class GlobalTransactionMgr implements MemoryTrackable {
      * <p>
      * NOTE: the result is only meaningful while `explicitTxnStateLock` is held, otherwise another session may
      * register a transaction with the same label right after the check returns. Callers that register a
-     * transaction afterwards must go through {@link #addTransactionStateWithLabelCheck}.
+     * transaction afterwards must go through {@link #beginExplicitTransaction} or
+     * {@link #addTransactionStateWithLabelCheck}.
      *
      * @param label the label to check
      * @throws LabelAlreadyUsedException if the label is already used by another non-aborted transaction
@@ -210,21 +250,59 @@ public class GlobalTransactionMgr implements MemoryTrackable {
      * either would reintroduce the race it exists to close. Transactions already carrying a dbId are covered
      * by the DatabaseTransactionMgr scan, so only {@code dbId == 0} — never assigned — and this database
      * are considered.
+     *
+     * <p>Counts the same transactions as {@link #getOldestExplicitTransactionBefore}, under the same lock, and
+     * returns at the first one it finds.
      */
     public boolean hasRunningExplicitTransactionBefore(long endTransactionId, long dbId) {
-        for (ExplicitTxnState explicitTxnState : explicitTxnStateMap.values()) {
-            TransactionState txnState = explicitTxnState.getTransactionState();
-            if (txnState == null || !txnState.isRunning()) {
-                continue;
+        synchronized (explicitTxnStateLock) {
+            for (ExplicitTxnState explicitTxnState : explicitTxnStateMap.values()) {
+                if (isRunningExplicitTransactionBefore(explicitTxnState.getTransactionState(), endTransactionId,
+                        dbId)) {
+                    return true;
+                }
             }
-            if (txnState.getTransactionId() > endTransactionId) {
-                continue;
-            }
-            if (txnState.getDbId() == 0 || txnState.getDbId() == dbId) {
-                return true;
-            }
+            return false;
         }
-        return false;
+    }
+
+    /**
+     * The oldest explicit transaction with an id at or below {@code endTransactionId} that is still running and has
+     * not been bound to a database other than {@code dbId}, or null when there is none.
+     *
+     * <p>An explicit transaction draws its id at BEGIN but adds a table to its table list only when one of its
+     * statements writes that table, so a transaction reported here may still write any table of the database. A
+     * caller that waits for the transactions below a watermark on some tables, and must not miss one that writes
+     * them later, waits for these as well. The answer is exact for a watermark drawn before the call: the scan runs
+     * under {@code explicitTxnStateLock}, under which {@link #beginExplicitTransaction} draws the id and registers the
+     * transaction.
+     *
+     * <p>A transaction is judged by the state held here, not by the database's record. The database records state
+     * changes such as an abort on a copy, so after an abort elsewhere (a stream load cancel, for example) this state
+     * still reads PREPARE, and the transaction keeps counting until its session ends it or it times out. That is on
+     * purpose: once the database evicts the finished record, the session's next statement registers the transaction
+     * again, and a job that had stopped waiting for it would miss its writes.
+     */
+    @Nullable
+    public TransactionState getOldestExplicitTransactionBefore(long endTransactionId, long dbId) {
+        synchronized (explicitTxnStateLock) {
+            TransactionState oldest = null;
+            for (ExplicitTxnState explicitTxnState : explicitTxnStateMap.values()) {
+                TransactionState txnState = explicitTxnState.getTransactionState();
+                if (isRunningExplicitTransactionBefore(txnState, endTransactionId, dbId)
+                        && (oldest == null || txnState.getTransactionId() < oldest.getTransactionId())) {
+                    oldest = txnState;
+                }
+            }
+            return oldest;
+        }
+    }
+
+    // The explicit transactions that hasRunningExplicitTransactionBefore and getOldestExplicitTransactionBefore count.
+    private static boolean isRunningExplicitTransactionBefore(@Nullable TransactionState txnState,
+                                                              long endTransactionId, long dbId) {
+        return txnState != null && txnState.isRunning() && txnState.getTransactionId() <= endTransactionId
+                && (txnState.getDbId() == 0 || txnState.getDbId() == dbId);
     }
 
     public ExplicitTxnState getExplicitTxnState(long txnId) {
@@ -665,19 +743,93 @@ public class GlobalTransactionMgr implements MemoryTrackable {
             @NotNull List<TabletFailInfo> tabletFailInfos,
             @Nullable TxnCommitAttachment txnCommitAttachment,
             long timeoutMs) throws StarRocksException, LockTimeoutException {
+        return retryCommitOnRateLimitExceeded(db, transactionId, tabletCommitInfos, tabletFailInfos,
+                txnCommitAttachment, timeoutMs, null);
+    }
+
+    // The optional cancellation check runs under the table write lock and must not block.
+    @NotNull
+    public VisibleStateWaiter retryCommitOnRateLimitExceeded(
+            @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
+            @NotNull List<TabletFailInfo> tabletFailInfos, @Nullable TxnCommitAttachment txnCommitAttachment,
+            long timeoutMs, @Nullable BooleanSupplier cancelled) throws StarRocksException, LockTimeoutException {
         long startTime = System.currentTimeMillis();
         while (true) {
             try {
                 return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
-                        txnCommitAttachment, timeoutMs);
+                        txnCommitAttachment, timeoutMs, cancelled);
             } catch (CommitRateExceededException e) {
-                throttleCommitOnRateExceed(e, startTime, timeoutMs);
+                if (cancelled == null) {
+                    throttleCommitOnRateExceed(e, startTime, timeoutMs);
+                } else {
+                    if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
+                        throw e;
+                    }
+                    // A throttled rewrite can otherwise keep its transaction open through a long sleep.
+                    long remaining;
+                    while ((remaining = e.getAllowCommitTime() - System.currentTimeMillis()) > 0) {
+                        if (cancelled.getAsBoolean()) {
+                            throw new StarRocksException("Transaction " + transactionId + " cancelled before commit");
+                        }
+                        ThreadUtil.sleepAtLeastIgnoreInterrupts(Math.min(remaining, PUBLISH_WAIT_CHECK_INTERVAL_MS));
+                    }
+                }
             } catch (LockTimeoutException e) {
                 throw e;
             } catch (Exception e) {
                 LOG.warn("fail to commit", e);
                 throw new StarRocksException("fail to execute commit task: " + e.getMessage(), e);
             }
+        }
+    }
+
+    /**
+     * The same as {@link #retryCommitOnRateLimitExceeded}, for a caller on the pool of a leader daemon, which a
+     * demotion stops with shutdownNow() and then waits for: the wait for the time the commit rate limit allows the
+     * commit at ends when the thread is interrupted or this FE is leaving the leader role, instead of sleeping through
+     * the interrupt and keeping the daemon from quiescing.
+     *
+     * @throws InterruptedException if the thread is interrupted while it waits for the allowed commit time
+     */
+    @NotNull
+    public VisibleStateWaiter retryCommitOnRateLimitExceededInterruptibly(
+            @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
+            @NotNull List<TabletFailInfo> tabletFailInfos,
+            @Nullable TxnCommitAttachment txnCommitAttachment,
+            long timeoutMs) throws StarRocksException, LockTimeoutException, InterruptedException {
+        long startTime = System.currentTimeMillis();
+        while (true) {
+            try {
+                return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
+                        txnCommitAttachment, timeoutMs, null);
+            } catch (CommitRateExceededException e) {
+                if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
+                    throw e;
+                }
+                waitForAllowedCommitTime(transactionId, e.getAllowCommitTime());
+            } catch (LockTimeoutException e) {
+                throw e;
+            } catch (Exception e) {
+                LOG.warn("fail to commit", e);
+                throw new StarRocksException("fail to execute commit task: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    // Sleeps until allowCommitTimeMs. Every PUBLISH_WAIT_CHECK_INTERVAL_MS it checks whether this FE is leaving the
+    // leader role, which also ends the wait of a thread whose interrupt was cleared before the wait.
+    private void waitForAllowedCommitTime(long transactionId, long allowCommitTimeMs)
+            throws StarRocksException, InterruptedException {
+        while (true) {
+            long leftMs = allowCommitTimeMs - System.currentTimeMillis();
+            if (leftMs <= 0) {
+                return;
+            }
+            if (globalStateMgr.shouldStopPublishWaitAfterCommit()) {
+                throw new StarRocksException("stop waiting to commit txn " + transactionId
+                        + " because this FE is leaving the leader role");
+            }
+            Thread.sleep(Math.min(leftMs, PUBLISH_WAIT_CHECK_INTERVAL_MS));
         }
     }
 
@@ -702,7 +854,8 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     private VisibleStateWaiter commitTransactionUnderDatabaseWLock(
             @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
             @NotNull List<TabletFailInfo> tabletFailInfos,
-            @Nullable TxnCommitAttachment attachment, long timeoutMs) throws StarRocksException, LockTimeoutException {
+            @Nullable TxnCommitAttachment attachment, long timeoutMs, @Nullable BooleanSupplier cancelled)
+            throws StarRocksException, LockTimeoutException {
         TransactionState transactionState = getTransactionStateOrThrow(db.getId(), transactionId);
         List<Long> tableId = transactionState.getTableIdList();
         Locker locker = new Locker();
@@ -711,6 +864,11 @@ public class GlobalTransactionMgr implements MemoryTrackable {
                     "get database write lock timeout, database=" + db.getFullName() + ", timeout=" + timeoutMs + "ms");
         }
         try {
+            // A cancellation may have dropped the target partition while collecting tablet reports
+            // or waiting for a retry. Check on every attempt, serialized with partition removal.
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new StarRocksException("Transaction " + transactionId + " cancelled before commit");
+            }
             return commitTransaction(db.getId(), transactionId, tabletCommitInfos, tabletFailInfos, attachment);
         } finally {
             locker.unLockTablesWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE);
@@ -1102,8 +1260,30 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     public void removeExpiredTxns() {
         long currentMillis = System.currentTimeMillis();
         for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
-            dbTransactionMgr.removeExpiredTxns(currentMillis);
+            try {
+                dbTransactionMgr.removeExpiredTxns(currentMillis);
+            } catch (Exception e) {
+                // Each database is cleaned on its own: one that fails must not leave the databases after it
+                // uncleaned, in this round and in every later one that fails at the same database.
+                LOG.warn("failed to remove expired transactions of db {}", dbTransactionMgr.getDbId(), e);
+                // The checkpoint worker runs this on a throwaway copy of the state, which is not reported.
+                if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                    MetricRepo.COUNTER_TXN_CLEANUP_FAILED.increase(1L);
+                }
+            }
         }
+    }
+
+    /**
+     * @return the number of final status transactions all databases still retain, which is what
+     * {@link #removeExpiredTxns()} has left to clean. Does not take any transaction lock.
+     */
+    public long getFinalStatusTxnNum() {
+        long num = 0;
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            num += dbTransactionMgr.getFinalStatusTxnNum();
+        }
+        return num;
     }
 
     /**
@@ -1336,6 +1516,31 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         }
     }
 
+    /**
+     * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
+     * loads that its old process coordinated would hold their transactions and labels until the transaction timeout.
+     * Abort the PREPARE transactions that the old process began, told by its process uid. The transactions of the new
+     * process carry another uid.
+     */
+    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, TUniqueId oldProcessUid) {
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateProcess(backendId, oldProcessUid);
+            if (txnIds.isEmpty()) {
+                continue;
+            }
+            LOG.info("coordinate BE {} (id {}) restarted, abort the transactions of its old process: {}",
+                    host, backendId, txnIds);
+            for (Long txnId : txnIds) {
+                try {
+                    dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,
+                            Collections.emptyList(), Collections.emptyList());
+                } catch (StarRocksException e) {
+                    LOG.warn("Abort txn {} on restarted coordinate BE {} failed, msg={}", txnId, host, e.getMessage());
+                }
+            }
+        }
+    }
+
     public void saveTransactionStateV2(ImageWriter imageWriter) throws IOException, SRMetaBlockException {
         int txnNum = getTransactionNum();
         final int cnt = 2 + txnNum;
@@ -1378,5 +1583,41 @@ public class GlobalTransactionMgr implements MemoryTrackable {
             size += dbTxnMgr.estimateSize();
         }
         return size;
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.GLOBAL_TRANSACTION_MGR)) {
+            writer.writeManager(GlobalTransactionMgrPB.newBuilder().setIdGenerator(idGenerator.toProto()).build());
+            for (DatabaseTransactionMgr manager : dbIdToDatabaseTransactionMgrs.values()) {
+                manager.unprotectWriteAllTransactionStates(writer);
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.GLOBAL_TRANSACTION_MGR, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        GlobalTransactionMgrPB manager = reader.readManager(GlobalTransactionMgrPB.parser());
+        idGenerator = TransactionIdGenerator.fromProto(manager.getIdGenerator());
+        long now = System.currentTimeMillis();
+        List<TransactionState> states = new ArrayList<>();
+        try {
+            reader.readEntries(TransactionStatePB.parser(), pb -> {
+                TransactionState state = TransactionState.fromProto(pb);
+                if (state.isExpired(now)) {
+                    LOG.info("discard expired transaction state: {}", state);
+                } else if (state.getTransactionStatus() == TransactionStatus.UNKNOWN) {
+                    LOG.info("discard unknown transaction state: {}", state);
+                } else {
+                    states.add(state);
+                }
+            });
+        } catch (IllegalArgumentException e) {
+            throw new ImageFormatException("invalid transaction entry", e);
+        }
+        // putTransactionStats sorts by commitTime before rebuilding each DB's dependency graph.
+        putTransactionStats(states);
     }
 }

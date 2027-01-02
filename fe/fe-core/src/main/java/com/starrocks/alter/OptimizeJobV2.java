@@ -71,6 +71,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.stream.Collectors;
 
 public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
@@ -102,13 +105,17 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     private List<String> tmpPartitionNames = Lists.newArrayList();
 
     @SerializedName(value = "allPartitionOptimized")
-    private Boolean allPartitionOptimized = false;
+    private Boolean updateDefaultDistribution = false;
 
     @SerializedName(value = "distributionInfo")
     private DistributionInfo distributionInfo;
 
     @SerializedName(value = "optimizeOperation")
     private String optimizeOperation = "";
+
+    // In-memory state for an asynchronous rewrite cancellation in progress. Guarded by this monitor.
+    private transient CompletableFuture<Boolean> rewriteCancelFuture;
+    private transient String pendingCancelErrMsg;
 
     // for deserialization
     public OptimizeJobV2() {
@@ -135,7 +142,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         this.rewriteTasks = job.rewriteTasks == null ? null : Lists.newArrayList(job.rewriteTasks);
         this.sourcePartitionNames = job.sourcePartitionNames == null ? null : Lists.newArrayList(job.sourcePartitionNames);
         this.tmpPartitionNames = job.tmpPartitionNames == null ? null : Lists.newArrayList(job.tmpPartitionNames);
-        this.allPartitionOptimized = job.allPartitionOptimized;
+        this.updateDefaultDistribution = job.updateDefaultDistribution;
         this.distributionInfo = job.distributionInfo;
         this.optimizeOperation = job.optimizeOperation;
     }
@@ -153,9 +160,11 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         rewriteTasks.clear();
         sourcePartitionNames.clear();
         tmpPartitionNames.clear();
-        allPartitionOptimized = false;
+        updateDefaultDistribution = false;
         distributionInfo = null;
         progress = 0;
+        rewriteCancelFuture = null;
+        pendingCancelErrMsg = null;
         if (jobState == JobState.PENDING) {
             // Undo a partially executed runPendingJob: a fenced attempt may have appended tmp
             // partition ids that the durable PENDING image does not have; re-running with the
@@ -369,6 +378,13 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         LOG.info("transfer optimize job {} state to {}", jobId, this.jobState);
     }
 
+    @Override
+    protected void onComputeResourceUnavailable() {
+        if (rewriteCancelFuture != null && rewriteCancelFuture.isDone()) {
+            cancelInternal(pendingCancelErrMsg);
+        }
+    }
+
     /**
      * runRunningJob()
      * 1. Wait insert into tasks to be finished.
@@ -378,6 +394,21 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     @Override
     protected void runRunningJob() throws AlterCancelException {
         Preconditions.checkState(jobState == JobState.RUNNING, jobState);
+
+        // Resume asynchronous rewrite cancellation without blocking the serial ALTER scheduler or
+        // advancing the job while coordinator notifications are still in flight.
+        if (rewriteCancelFuture != null) {
+            if (rewriteCancelFuture.isDone()) {
+                cancelInternal(pendingCancelErrMsg);
+            }
+            return;
+        }
+
+        // AlterJobV2.run falls through when timeout cancellation cannot take the task run lock.
+        // Retry cancellation next round, even if the rewrites have finished in the meantime.
+        if (isTimeout()) {
+            return;
+        }
 
         // must check if db or table still exist first.
         // or if table is dropped, the tasks will never be finished,
@@ -495,17 +526,20 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return;
         }
 
-        // replace partition
         try (AutoCloseableLock ignore =
                      new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.WRITE)) {
             onFinished(db, tbl);
+            this.progress = 100;
+            this.finishedTimeMs = System.currentTimeMillis();
+
+            // onFinished journals the partition swap. Commit the default distribution and the job result together.
+            persistStateChange(this, JobState.FINISHED, () -> {
+                if (updateDefaultDistribution) {
+                    tbl.setDefaultDistributionInfo(distributionInfo);
+                }
+                tbl.setState(OlapTableState.NORMAL);
+            });
         }
-
-        this.progress = 100;
-        this.finishedTimeMs = System.currentTimeMillis();
-
-        // Replace tmp partitions log with be written in onFinished(), so do not need to apply here.
-        persistStateChange(this, JobState.FINISHED);
         LOG.info("optimize job finished: {}", jobId);
         this.span.end();
     }
@@ -578,8 +612,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             }
             Set<Long> notVisibleTempPartitionIds = getNotVisibleTempPartitionIds(rewrittenTempPartitions);
 
-            boolean hasFailedTask = false;
-            String errMsg = "";
+            StringJoiner skippedPartitions = new StringJoiner(", ");
             for (OptimizeTask rewriteTask : rewriteTasks) {
                 String partitionName = rewriteTask.getPartitionName();
                 List<Long> conflictingTxnIds =
@@ -612,80 +645,34 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     sourcePartitionNames.remove(partitionName);
                     tmpPartitionNames.remove(rewriteTask.getTempPartitionName());
                     targetTable.dropTempPartition(rewriteTask.getTempPartitionName(), true);
-                    hasFailedTask = true;
                     if (hasIngestion) {
-                        errMsg += partitionName + " has ingestion during optimize"
-                                + PartitionUtils.formatConflictingTxnIds(conflictingTxnIds) + ", ";
+                        skippedPartitions.add(partitionName + " has ingestion during optimize"
+                                + PartitionUtils.formatConflictingTxnIds(conflictingTxnIds));
                     } else if (rewriteNotVisible) {
-                        errMsg += partitionName + " rewritten data is not visible yet, ";
+                        skippedPartitions.add(partitionName + " rewritten data is not visible yet");
                     } else {
-                        errMsg += partitionName + " rewrite task execute failed, ";
+                        skippedPartitions.add(partitionName + " rewrite task execute failed");
                     }
                 }
             }
 
+            String skippedPartitionsMessage = skippedPartitions.toString();
+            boolean hasFailedTask = !skippedPartitionsMessage.isEmpty();
+            String failureDetails = hasFailedTask ? skippedPartitionsMessage + ", " : "";
             if (sourcePartitionNames.isEmpty()) {
-                throw new AlterCancelException("all partitions rewrite failed [" + errMsg + "]");
+                throw new AlterCancelException("all partitions rewrite failed [" + failureDetails + "]");
             }
 
             if (hasFailedTask && (optimizeClause.getKeysDesc() != null || optimizeClause.getSortKeys() != null)) {
                 rewriteTasks.forEach(
                         rewriteTask -> targetTable.dropTempPartition(rewriteTask.getTempPartitionName(), true));
                 throw new AlterCancelException(
-                        "optimize keysType or sort keys failed since some partitions rewrite failed [" + errMsg + "]");
+                        "optimize keysType or sort keys failed since some partitions rewrite failed ["
+                                + failureDetails + "]");
             }
 
-            allPartitionOptimized = false;
-            if (!hasFailedTask && optimizeClause.getDistributionDesc() != null) {
-                Set<String> targetPartitionNames = targetTable.getPartitionNames();
-                long targetPartitionNum = targetPartitionNames.size();
-                targetPartitionNames.retainAll(sourcePartitionNames);
-
-                if (optimizeClause.isTableOptimize()) {
-                    boolean partial = targetPartitionNames.size() != targetPartitionNum
-                            || targetPartitionNum != sourcePartitionNames.size();
-                    if (DistributionDescAnalyzer.isDifferentDistributionType(optimizeClause.getDistributionDesc(),
-                            targetTable.getDefaultDistributionInfo())) {
-                        if (partial) {
-                            // partial partitions of target table are optimized
-                            throw new AlterCancelException("can not change distribution type of target table" +
-                                    " since partial partitions are not optimized [" + errMsg + "]");
-                        }
-                    } else if (partial && changesDistributionColumns(optimizeClause, targetTable)) {
-                        // A partition the job did not rewrite, such as one a load created by expression while it
-                        // ran, would keep the old distribution columns, and no load could write it together with
-                        // the others (OlapTableSink#setDistributedColumns).
-                        Set<String> notOptimized = targetTable.getPartitionNames();
-                        notOptimized.removeAll(sourcePartitionNames);
-                        throw new AlterCancelException("can not change distribution columns of target table since"
-                                + " partitions " + notOptimized + " are not optimized [" + errMsg + "]");
-                    }
-                    allPartitionOptimized = true;
-                }
-            } else {
-                if (optimizeClause.getDistributionDesc() != null) {
-                    // hasFailedTask == true
-                    DistributionDesc optimizeDistributionDesc = optimizeClause.getDistributionDesc();
-                    DistributionDesc tableDistributionDesc = targetTable.getDefaultDistributionInfo().toDistributionDesc(
-                            targetTable.getIdToColumn());
-                    if (DistributionDescAnalyzer.isDifferentDistributionType(optimizeDistributionDesc,
-                            targetTable.getDefaultDistributionInfo())) {
-                        throw new AlterCancelException("can not change distribution type of target table" +
-                                " since some partitions rewrite failed [" + errMsg + "]");
-                    }
-                    if (tableDistributionDesc instanceof HashDistributionDesc) {
-                        HashDistributionDesc tableHashDistributionDesc = (HashDistributionDesc) tableDistributionDesc;
-                        HashDistributionDesc optimizeHashDistributionDesc = (HashDistributionDesc) optimizeDistributionDesc;
-                        if (!tableHashDistributionDesc.getDistributionColumnNames()
-                                .equals(optimizeHashDistributionDesc.getDistributionColumnNames())) {
-                            throw new AlterCancelException("can not change distribution column of target table" +
-                                    " from " + tableHashDistributionDesc.getDistributionColumnNames() + " to " +
-                                    optimizeHashDistributionDesc.getDistributionColumnNames() +
-                                    " since some partitions rewrite failed [" + errMsg + "]");
-                        }
-                    }
-                }
-            }
+            DistributionInfo newDefaultDistribution =
+                    prepareDefaultDistribution(targetTable, hasFailedTask, failureDetails);
 
             Set<Tablet> sourceTablets = Sets.newHashSet();
             sourcePartitionNames.forEach(name -> {
@@ -728,20 +715,79 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             }
             targetTable.lastSchemaUpdateTime.set(System.nanoTime());
 
-            if (allPartitionOptimized && optimizeClause.getDistributionDesc() != null) {
-                this.distributionInfo =
-                        DistributionInfoBuilder.build(optimizeClause.getDistributionDesc(), targetTable.getColumns());
-                targetTable.setDefaultDistributionInfo(distributionInfo);
-            }
-            targetTable.setState(OlapTableState.NORMAL);
+            this.distributionInfo = newDefaultDistribution;
+            this.updateDefaultDistribution = newDefaultDistribution != null;
+            this.errMsg = skippedPartitionsMessage;
 
             LOG.info("optimize job {} finish replace partitions dbId:{}, tableId:{},"
-                            + "source partitions:{}, tmp partitions:{}, allOptimized:{}",
-                    jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, allPartitionOptimized);
+                            + "source partitions:{}, tmp partitions:{}, updateDefaultDistribution:{}",
+                    jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, updateDefaultDistribution);
         } catch (Exception e) {
             LOG.warn("optimize table failed dbId:{}, tableId:{} exception: {}", dbId, tableId, e);
             throw new AlterCancelException("optimize table failed " + e.getMessage());
         }
+    }
+
+    private DistributionInfo prepareDefaultDistribution(OlapTable table, boolean hasFailedTask, String failureDetails)
+            throws AlterCancelException, DdlException {
+        DistributionDesc requestedDistribution = optimizeClause.getDistributionDesc();
+        boolean wholeTable = optimizeClause.isTableOptimize();
+        if (requestedDistribution == null || (!wholeTable && !hasFailedTask)) {
+            return null;
+        }
+
+        DistributionInfo currentDistribution = table.getDefaultDistributionInfo();
+        boolean changesType =
+                DistributionDescAnalyzer.isDifferentDistributionType(requestedDistribution, currentDistribution);
+        boolean partial = hasFailedTask;
+        if (hasFailedTask) {
+            if (changesType) {
+                throw new AlterCancelException("can not change distribution type of target table" +
+                        " since some partitions rewrite failed [" + failureDetails + "]");
+            }
+            if (changesDistributionColumns(optimizeClause, table)) {
+                HashDistributionDesc currentHash =
+                        (HashDistributionDesc) currentDistribution.toDistributionDesc(table.getIdToColumn());
+                HashDistributionDesc requestedHash = (HashDistributionDesc) requestedDistribution;
+                throw new AlterCancelException("can not change distribution column of target table" +
+                        " from " + currentHash.getDistributionColumnNames() + " to " +
+                        requestedHash.getDistributionColumnNames() +
+                        " since some partitions rewrite failed [" + failureDetails + "]");
+            }
+        } else {
+            // A partition created during the job can still have the old distribution.
+            Set<String> notOptimized = table.getPartitionNames();
+            int partitionCount = notOptimized.size();
+            if (partitionCount <= sourcePartitionNames.size()) {
+                // HashSet.removeAll would scan the source list for each current partition.
+                Set<String> optimized = Sets.newHashSet(sourcePartitionNames);
+                notOptimized.removeIf(optimized::contains);
+            } else {
+                notOptimized.removeAll(sourcePartitionNames);
+            }
+            partial = !notOptimized.isEmpty() || partitionCount != sourcePartitionNames.size();
+            if (partial && changesType) {
+                throw new AlterCancelException("can not change distribution type of target table" +
+                        " since partial partitions are not optimized [" + failureDetails + "]");
+            }
+            if (partial && changesDistributionColumns(optimizeClause, table)) {
+                throw new AlterCancelException("can not change distribution columns of target table since"
+                        + " partitions " + notOptimized + " are not optimized [" + failureDetails + "]");
+            }
+        }
+
+        if (!wholeTable) {
+            return null;
+        }
+        // The checks above require every remaining partition to use the same ordered hash columns.
+        if (partial && currentDistribution instanceof HashDistributionInfo currentHash
+                && requestedDistribution instanceof HashDistributionDesc requestedHash
+                && requestedHash.getBuckets() > 0) {
+            HashDistributionInfo updatedDistribution = currentHash.copy();
+            updatedDistribution.setBucketNum(requestedHash.getBuckets());
+            return updatedDistribution;
+        }
+        return hasFailedTask ? null : DistributionInfoBuilder.build(requestedDistribution, table.getColumns());
     }
 
     /**
@@ -767,6 +813,53 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         return false;
     }
 
+    @Override
+    public boolean cancel(String errMsg, boolean force) {
+        CompletableFuture<Boolean> cancelFuture;
+        synchronized (this) {
+            if (jobState.isFinalState()) {
+                return false;
+            }
+            if (cancelImpl(errMsg, force)) {
+                cancelHook(true);
+                return true;
+            }
+            cancelFuture = rewriteCancelFuture;
+            if (cancelFuture == null) {
+                cancelHook(false);
+                return false;
+            }
+        }
+        // Wait for coordinator notifications outside the job monitor so the serial
+        // SchemaChangeHandler daemon can inspect this job and advance unrelated ALTER jobs.
+        try {
+            cancelFuture.join();
+        } catch (CompletionException e) {
+            LOG.warn("async rewrite cancellation for optimize job {} ended exceptionally", jobId, e);
+        }
+        synchronized (this) {
+            if (jobState == JobState.CANCELLED) {
+                return true;
+            }
+            if (jobState.isFinalState() || rewriteCancelFuture != cancelFuture) {
+                cancelHook(false);
+                return false;
+            }
+            boolean cancelled = cancelImpl(errMsg, force);
+            cancelHook(cancelled);
+            return cancelled;
+        }
+    }
+
+    private static boolean isCancellationSucceeded(CompletableFuture<Boolean> future) {
+        try {
+            return Boolean.TRUE.equals(future.join());
+        } catch (CompletionException e) {
+            LOG.warn("async rewrite cancellation ended exceptionally", e);
+            return false;
+        }
+    }
+
     /**
      * cancelImpl() can be called any time any place.
      * We need to clean any possible residual of this job.
@@ -777,12 +870,54 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return false;
         }
 
-        this.errMsg = errMsg;
+        if (rewriteCancelFuture != null) {
+            if (!rewriteCancelFuture.isDone()) {
+                return false;
+            }
+            if (!isCancellationSucceeded(rewriteCancelFuture)) {
+                rewriteCancelFuture = null;
+            }
+        }
+
+        if (rewriteCancelFuture == null) {
+            // A submitted rewrite may still be queued. Cancel by the assigned task id, never by a name
+            // that may have collided during registration. Replay only applies the recorded state changes.
+            List<Long> taskIds = rewriteTasks.stream()
+                    .filter(task -> task.getOptimizeTaskState() == Constants.TaskRunState.RUNNING)
+                    .map(OptimizeTask::getId)
+                    .collect(Collectors.toList());
+            if (!taskIds.isEmpty()) {
+                CompletableFuture<Boolean> future = GlobalStateMgr.getCurrentState().getTaskManager()
+                        .cancelTaskRunsAsync(taskIds, "Cancelled by OPTIMIZE job " + jobId);
+                if (future == null) {
+                    LOG.warn("Could not acquire the task run lock to cancel rewrites for optimize job {}", jobId);
+                    return false;
+                }
+                rewriteCancelFuture = future;
+                String prevErrMsg = pendingCancelErrMsg;
+                if (pendingCancelErrMsg == null) {
+                    pendingCancelErrMsg = errMsg;
+                }
+                if (!future.isDone()) {
+                    return false;
+                }
+                if (!isCancellationSucceeded(future)) {
+                    rewriteCancelFuture = null;
+                    pendingCancelErrMsg = prevErrMsg;
+                    return false;
+                }
+            }
+        }
+
+        String effectiveErrMsg = pendingCancelErrMsg != null ? pendingCancelErrMsg : errMsg;
+        this.errMsg = effectiveErrMsg;
         this.finishedTimeMs = System.currentTimeMillis();
         persistStateChange(this, JobState.CANCELLED, this::cancelInternal);
+        rewriteCancelFuture = null;
+        pendingCancelErrMsg = null;
 
-        LOG.info("cancel {} job {}, err: {}", this.type, jobId, errMsg);
-        span.setStatus(StatusCode.ERROR, errMsg);
+        LOG.info("cancel {} job {}, err: {}", this.type, jobId, effectiveErrMsg);
+        span.setStatus(StatusCode.ERROR, effectiveErrMsg);
         span.end();
         return true;
     }
@@ -916,7 +1051,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     private void onReplayFinished(OptimizeJobV2 replayedJob, OlapTable targetTable) {
         this.sourcePartitionNames = replayedJob.sourcePartitionNames;
         this.tmpPartitionNames = replayedJob.tmpPartitionNames;
-        this.allPartitionOptimized = replayedJob.allPartitionOptimized;
+        this.updateDefaultDistribution = replayedJob.updateDefaultDistribution;
         this.optimizeOperation = replayedJob.optimizeOperation;
 
         Set<Tablet> sourceTablets = Sets.newHashSet();
@@ -936,7 +1071,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         }
         sourceTablets.forEach(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()::markTabletForceDelete);
 
-        if (allPartitionOptimized && replayedJob.distributionInfo != null) {
+        if (Boolean.TRUE.equals(updateDefaultDistribution) && replayedJob.distributionInfo != null) {
             this.distributionInfo = replayedJob.distributionInfo;
             LOG.debug("set distribution info to table: {}", distributionInfo);
             targetTable.setDefaultDistributionInfo(distributionInfo);
@@ -944,8 +1079,8 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         targetTable.setState(OlapTableState.NORMAL);
 
         LOG.info("finish replay optimize job {} dbId:{}, tableId:{},"
-                        + "source partitions:{}, tmp partitions:{}, allOptimized:{}",
-                jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, allPartitionOptimized);
+                        + "source partitions:{}, tmp partitions:{}, updateDefaultDistribution:{}",
+                jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, updateDefaultDistribution);
     }
 
     /**
@@ -964,8 +1099,9 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             }
         }
 
-        this.jobState = JobState.FINISHED;
+        this.errMsg = replayedJob.errMsg;
         this.finishedTimeMs = replayedJob.finishedTimeMs;
+        this.jobState = JobState.FINISHED;
 
         LOG.info("replay finished optimize job: {}", jobId);
     }

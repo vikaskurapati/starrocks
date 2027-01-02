@@ -44,6 +44,7 @@ import adbc_driver_flightsql.dbapi as flight_sql
 import mysql.connector
 import os
 import re
+import shlex
 import subprocess
 
 import ast
@@ -65,6 +66,7 @@ from timeout_decorator import timeout, TimeoutError
 from dbutils.pooled_db import PooledDB
 
 from lib import skip
+from lib import storage_config
 from lib.result_format import format_cell
 from lib import data_delete_lib
 from lib import data_insert_lib
@@ -228,6 +230,10 @@ T_R_DB = "t_r_db"
 T_R_TABLE = "t_r_table"
 
 SECRET_INFOS = {}
+# Environment exported to every `shell:` command. Populated by
+# StarrocksSQLApiLib._init_storage_config so the storage-cli shim can reach
+# the same backend the tests template their paths against.
+STORAGE_ENV = {}
 TASK_RUN_SUCCESS_STATES = set(["SUCCESS", "MERGED", "SKIPPED"])
 TASK_RUN_FINAL_STATES = set(["SUCCESS", "MERGED", "SKIPPED", "FAILED"])
 
@@ -244,6 +250,10 @@ class StarrocksSQLApiLib(object):
         self.data_path = common_data_path
         self.db = list()
         self.resource = list()
+        # The warehouses create_catalog and create_hive_database assigned to this case, removed in tearDown.
+        self.default_warehouses = list()
+        # The case's CLEANUP statements with this run's uuids, set by _init_data; empty until then.
+        self.case_cleanup = list()
         self.arrow_sql_lib = ArrowSqlLib()
         # The alter statement each thread last ran, see _remember_alter.
         self._last_alter_local = threading.local()
@@ -254,6 +264,10 @@ class StarrocksSQLApiLib(object):
         self.trino_lib = TrinoLib()
         self.spark_lib = SparkLib()
         self.hive_lib = HiveLib()
+        # The connection observer: statements run on, opened by connect_observer.
+        self.observer_lib = None
+        self.observer_endpoint = None
+        self._observer_session = None
         self.be_num = 0
         self.mysql_host = ""
         self.mysql_port = ""
@@ -665,7 +679,50 @@ class StarrocksSQLApiLib(object):
 
                 self.__setattr__(each_env_key, each_env_value)
 
+        # Derive ${storage_root} / ${storage_cli} and the catalog property dict
+        # from the configured backend, instead of hard-coding oss:// in cases.
+        self._init_storage_config()
+
         StarrocksSQLApiLib._instance = True
+
+    def _init_storage_config(self):
+        """Resolve ${storage_root}, ${storage_cli} and the catalog properties.
+
+        CI keeps the historical OSS layout (object_store_type=oss), so the
+        derived values match what the tests used to hard-code. Local runs set
+        object_store_type to s3/minio/local and reuse the same test files; the
+        credential fields are read from [env.oss], the S3-compatible block.
+        create_catalog consumes the property string; cases never see it.
+        """
+        secret_key = getattr(self, "oss_sk", "")
+        config = storage_config.resolve(
+            backend=getattr(self, "object_store_type", ""),
+            bucket=getattr(self, "oss_bucket", ""),
+            access_key=getattr(self, "oss_ak", ""),
+            secret_key=secret_key,
+            endpoint=getattr(self, "oss_endpoint", ""),
+            region=getattr(self, "oss_region", ""),
+            path_style=getattr(self, "object_store_path_style", ""),
+            root_override=getattr(self, "object_store_root", ""),
+        )
+        self.object_store_type = config.backend
+        self.storage_root = config.root
+        self.storage_cli = config.cli
+        self.storage_props = config.sql_props
+        STORAGE_ENV.update(config.env)
+        if secret_key:
+            SECRET_INFOS["storage_secret_key"] = secret_key
+        # The templates no longer mention oss_bucket, so tie the derived names to
+        # the OSS component. Without this, a checkout with an unconfigured OSS
+        # selects the case and fails instead of skipping it. Other backends do
+        # not depend on [env.oss], so they are left alone.
+        if config.backend == "oss":
+            oss = self.component_status.setdefault(
+                "oss", {"status": bool(getattr(self, "oss_bucket", "")), "keys": []}
+            )
+            for key in ("storage_root", "storage_cli", "storage_props"):
+                if key not in oss["keys"]:
+                    oss["keys"].append(key)
 
     def connect_starrocks(self):
         mysql_dict = {
@@ -716,6 +773,275 @@ class StarrocksSQLApiLib(object):
     def close_hive(self):
         self.hive_lib.close()
 
+    # ------------------------------------------------------------------
+    # observer: run a statement on an observer FE
+    # ------------------------------------------------------------------
+    def list_frontends(self) -> List[Dict]:
+        """Every FE SHOW FRONTENDS lists, alive or not: name, host, query port, role, alive."""
+        res = self.execute_sql("show frontends;", ori=True)
+        tools.assert_true(res["status"], "SHOW FRONTENDS failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("Name", "IP", "QueryPort", "Role", "Alive"):
+            tools.assert_in(col, idx, "SHOW FRONTENDS has no %s column" % col)
+        return [
+            {
+                "name": str(row[idx["Name"]]),
+                "host": str(row[idx["IP"]]),
+                "port": str(row[idx["QueryPort"]]),
+                "role": str(row[idx["Role"]]),
+                "alive": str(row[idx["Alive"]]).lower() == "true",
+            }
+            for row in res["result"]
+        ]
+
+    @staticmethod
+    def _resolve_host(host):
+        try:
+            return socket.gethostbyname(host)
+        except OSError:
+            return host
+
+    def _same_address(self, fe, other) -> bool:
+        """Whether two SHOW FRONTENDS rows give the same query address."""
+        return str(fe["port"]) == str(other["port"]) and \
+            self._resolve_host(fe["host"]) == self._resolve_host(other["host"])
+
+    def _frontend_of_case(self, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE the case's own connection is on.
+
+        Asked on the connection itself, not matched by the [cluster] address: an address can reach
+        another FE than the one registered under it (a VIP, a proxy, a stale DNS name). An Arrow Flight
+        case asks over a MySQL connection to the same address.
+        """
+        if self.mysql_lib is self.starrocks_sql_lib:
+            return self._frontend_of_connection(self.mysql_lib, frontends)
+        probe = MysqlLib()
+        probe.connect({"host": self.mysql_host, "port": self.mysql_port, "user": self.mysql_user,
+                       "password": self.mysql_password})
+        try:
+            return self._frontend_of_connection(probe, frontends)
+        finally:
+            probe.close()
+
+    def connect_observer(self):
+        """Open the connection observer: statements run on; one per case, closed in tearDown.
+
+        The FE is an alive observer other than the one the case's connection is on. A cluster whose other
+        observers are all down fails the case, and so does one whose only observer is the case's own FE.
+        Once connected, the FE the connection actually landed on is checked the same way, so a wrong pick
+        fails the case instead of passing on a read that never left the leader or the case's own FE.
+
+        With no observer to reach (one FE, a leader with followers only, or observers that SHOW FRONTENDS
+        gives the case FE's address), the statements run on the case's own FE: the case and its R file are
+        still checked, nothing across FEs is, and the log says so.
+        """
+        if self.observer_lib is not None:
+            return
+
+        frontends = self.list_frontends()
+        mine = self._frontend_of_case(frontends)
+        others = [fe for fe in frontends if fe["name"] != mine["name"]]
+        observers = [fe for fe in others if fe["role"] == "OBSERVER"]
+        tools.assert_true(len(observers) > 0 or mine["role"] != "OBSERVER", "observer: the case's own FE %s is the "
+                          "only observer, a read there checks nothing across FEs; point [cluster] at the leader: %s"
+                          % (mine["name"], frontends))
+        # SHOW FRONTENDS gives every FE on the leader's host the leader's query port: such an FE
+        # cannot be reached at the address its row gives.
+        reachable = [fe for fe in observers if not self._same_address(fe, mine)]
+        if not reachable:
+            landed = self._open_observer(self.mysql_host, self.mysql_port, frontends, mine, own=True)
+            why = "the cluster has one FE" if not others else "the cluster has no observer" if not observers else \
+                "every observer SHOW FRONTENDS lists looks like %s:%s" % (mine["host"], mine["port"])
+            self_print("[OBSERVER] none: %s; observer: statements run on the case's own FE %s (%s) and check "
+                       "nothing across FEs" % (why, landed["name"], landed["role"]),
+                       color=ColorEnum.YELLOW, logout=True)
+            return
+
+        alive = [fe for fe in reachable if fe["alive"]]
+        tools.assert_true(len(alive) > 0, "observer: no observer other than %s (the case's FE) is alive: %s"
+                          % (mine["name"], observers))
+        target = min(alive, key=lambda fe: (fe["host"], int(fe["port"])))
+        landed = self._open_observer(target["host"], target["port"], frontends, mine, own=False)
+        self_print("[OBSERVER] %s:%s (%s, %s); the case is on %s (%s)"
+                   % (landed["host"], landed["port"], landed["role"], landed["name"], mine["name"], mine["role"]),
+                   color=ColorEnum.CYAN, logout=True)
+
+    def _open_observer(self, host, port, frontends, mine, own) -> Dict:
+        """Connect observer: to host:port and return the SHOW FRONTENDS row of the FE it landed on.
+
+        The FE must be the case's own if `own`, else an observer that is not the case's own. The
+        connection then keeps its reads there: a non-leader forwards a query to the leader when
+        follower_query_forward_mode is 'leader' (it can be set globally) or when its replay lags behind
+        (GlobalStateMgr.canRead), and the read would pass without running on the FE it is meant for.
+        """
+        lib = MysqlLib()
+        lib.connect({"host": host, "port": port, "user": self.mysql_user, "password": self.mysql_password})
+        try:
+            landed = self._frontend_of_connection(lib, frontends)
+            if own:
+                tools.assert_true(landed["name"] == mine["name"], "observer: the connection to %s:%s, the "
+                                  "case's own FE %s, landed on %s" % (host, port, mine["name"], landed["name"]))
+            else:
+                tools.assert_true(landed["role"] == "OBSERVER", "observer: the connection to %s:%s landed on "
+                                  "%s, a %s" % (host, port, landed["name"], landed["role"]))
+                tools.assert_true(landed["name"] != mine["name"], "observer: the connection to %s:%s landed "
+                                  "on the case's own FE %s" % (host, port, landed["name"]))
+            for variable in DEFAULT_SESSION_VARIABLES:
+                self.execute_sql("SET %s" % variable, lib=lib)
+            res = self.execute_sql("SET %s = 'follower'" % FOLLOWER_QUERY_FORWARD_MODE, lib=lib)
+            tools.assert_true(res["status"], "observer: cannot keep reads on %s: %s"
+                              % (landed["name"], str(res["msg"])))
+        except Exception:
+            lib.close()
+            raise
+        self.observer_lib, self.observer_endpoint, self._observer_session = lib, landed, None
+        return landed
+
+    def run_case_cleanup(self, statements):
+        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised."""
+        for stmt in statements or []:
+            try:
+                self.execute_single_statement(stmt, -1, False)
+            except Exception as e:
+                log.warning(f"cleanup stmt error: {e}")
+
+    def _frontend_of_connection(self, lib, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE a connection is on, found by its id in SHOW PROCESSLIST.
+
+        SHOW PROCESSLIST runs on the connection's own FE, lists every FE's connections and names the FE
+        of each; SHOW FRONTENDS itself is forwarded to the leader, so it cannot tell.
+        """
+        res = self.execute_sql("select connection_id()", ori=True, lib=lib)
+        tools.assert_true(res["status"], "observer: select connection_id() failed: %s" % str(res["msg"]))
+        conn_id = str(res["result"][0][0])
+        res = self.execute_sql("show processlist", ori=True, lib=lib)
+        tools.assert_true(res["status"], "observer: SHOW PROCESSLIST failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("ServerName", "Id", "Info"):
+            tools.assert_in(col, idx, "SHOW PROCESSLIST has no %s column" % col)
+        rows = [row for row in res["result"] if str(row[idx["Id"]]) == conn_id]
+        if len({str(row[idx["ServerName"]]) for row in rows}) > 1:
+            # Versions that do not put the FE id into the connection id reuse ids across FEs.
+            rows = [row for row in rows if str(row[idx["Info"]]).strip().lower().startswith("show processlist")]
+        names = {str(row[idx["ServerName"]]) for row in rows}
+        tools.assert_equal(len(names), 1, "observer: cannot tell which FE connection %s is on, SHOW PROCESSLIST "
+                           "rows with its id: %s" % (conn_id, rows))
+        name = names.pop()
+        landed = [fe for fe in frontends if fe["name"] == name]
+        tools.assert_true(len(landed) == 1, "observer: SHOW FRONTENDS does not list %s, the FE connection %s is "
+                          "on: %s" % (name, conn_id, frontends))
+        return landed[0]
+
+    def close_observer(self):
+        if self.observer_lib is not None:
+            self.observer_lib.close()
+        self.observer_lib, self.observer_endpoint, self._observer_session = None, None, None
+
+    def observer_execute_sql(self, sql):
+        """Run sql on the other FE, in the catalog and database the case's connection is in.
+
+        No SYNC: a change the statement returned for must be visible on every FE. A case that needs
+        the other FE to replay metadata first (CREATE CATALOG, internal tables) writes `observer: sync;`.
+
+        The case's catalog and database are read again only after a statement that may have switched
+        them (see observer_session_changed), not before every statement: a read meant to catch a stale
+        cache has to follow the change at once, without a round trip in between.
+        """
+        self.connect_observer()
+        if sql.strip().rstrip(";").strip().lower() == "sync":
+            # Needs no catalog, and must not wait for one: it is what lets the other FE see a new catalog.
+            return self.execute_sql(sql, lib=self.observer_lib)
+        if self._observer_session is None:
+            current = self.execute_sql("select catalog(), database()", ori=True)
+            tools.assert_true(current["status"], "observer: cannot read the current catalog: %s"
+                              % str(current["msg"]))
+            catalog, db = current["result"][0]
+            for stmt in ["set catalog `%s`" % catalog] + (["use `%s`" % db] if db else []):
+                res = self.execute_sql(stmt, lib=self.observer_lib)
+                tools.assert_true(res["status"], "observer: %s failed: %s" % (stmt, str(res["msg"])))
+            self._observer_session = (catalog, db)
+        return self.execute_sql(sql, lib=self.observer_lib)
+
+    def kill_statement_on_observer(self, statement, kill):
+        """Run `statement` on a connection of its own to the observer, kill it from there, and tell what is left.
+
+        `kill` is KILL CONNECTION or KILL QUERY. The KILL is sent once the leader runs the statement; the leader
+        lists it under the id of the connection it was forwarded from. The case must be on the leader.
+        """
+        self.connect_observer()
+        endpoint = self.observer_lib.connector
+        victim = _mysql.connect(host=endpoint.host, port=endpoint.port, user=self.mysql_user,
+                                passwd=self.mysql_password, connect_timeout=10, read_timeout=120)
+        try:
+            victim_id = str(victim.thread_id())
+            outcome = []
+
+            def run():
+                try:
+                    with victim.cursor() as cursor:
+                        cursor.execute(statement)
+                    outcome.append("finished")
+                except Exception as e:
+                    log.info("killed statement: %s" % e)
+                    outcome.append("failed")
+
+            def on_leader(running=False):
+                # An INSERT leaves current_queries for a moment between its planning entry and the entry of its
+                # coordinator; RUNNING is the state of the latter.
+                res = self.execute_sql("show proc '/current_queries'", ori=True)
+                tools.assert_true(res["status"], "cannot list the queries of the leader: %s" % str(res["msg"]))
+                names = [col[0] for col in res["desc"]]
+                conn_idx, state_idx = names.index("ConnectionId"), names.index("ExecState")
+                return any(str(row[conn_idx]) == victim_id and (not running or row[state_idx] == "RUNNING")
+                           for row in res["result"])
+
+            def on_observer():
+                res = self.execute_sql("show processlist", ori=True, lib=self.observer_lib)
+                tools.assert_true(res["status"], "cannot list the connections: %s" % str(res["msg"]))
+                idx = [col[0] for col in res["desc"]].index("Id")
+                return any(str(row[idx]) == victim_id for row in res["result"])
+
+            def wait_until(condition, seconds):
+                # Return what was seen last: asking again may land in that moment and contradict it.
+                deadline = time.time() + seconds
+                while True:
+                    if condition():
+                        return True
+                    if time.time() >= deadline:
+                        return False
+                    time.sleep(0.2)
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            tools.assert_true(wait_until(lambda: on_leader(running=True), 60),
+                              "the leader does not run the statement: %s" % outcome)
+
+            res = self.observer_execute_sql("%s %s" % (kill, victim_id))
+            tools.assert_true(res["status"], "%s failed: %s" % (kill, str(res["msg"])))
+            cancelled = wait_until(lambda: not on_leader(), 30)
+            thread.join(30)
+            tools.assert_false(thread.is_alive(), "the client still waits for the killed statement")
+            if kill.upper() == "KILL CONNECTION":
+                wait_until(lambda: not on_observer(), 10)
+            listed = on_observer()
+            try:
+                with victim.cursor() as cursor:
+                    cursor.execute("select 1")
+                usable = True
+            except _mysql.err.Error:
+                usable = False
+            return "statement: %s, on the leader: %s, connection: %s, %s" % (
+                outcome[0], "cancelled" if cancelled else "running", "listed" if listed else "gone",
+                "usable" if usable else "closed")
+        finally:
+            if victim.open:
+                victim.close()
+
+    def observer_session_changed(self, statement):
+        """Note that a statement run on the case's connection may have switched its catalog or database."""
+        if re.match(r"\s*(use\s|set\s+catalog\b)", statement, re.IGNORECASE):
+            self._observer_session = None
+
     def create_database(self, database_name, tolerate_exist=False):
         """
         create starrocks database if tolerate exist
@@ -729,75 +1055,111 @@ class StarrocksSQLApiLib(object):
     def use_database(self, db_name):
         return self.execute_sql("use %s" % db_name)
 
-    def create_iceberg_catalog(self, catalog_name, catalog_type):
-        """
-        Create an iceberg external catalog for SQL tests, dispatching to a
-        builder per backend type. Each builder reads its own sr.conf vars
-        and does whatever pre-setup that type needs (e.g. mkdir the
-        hadoop-file warehouse root).
+    def create_catalog(self, catalog_name, properties):
+        """Create an external catalog from a properties dict.
 
-        :param catalog_name: catalog name (already ${uuid0}-resolved)
-        :param catalog_type: one of {"hive", "hadoop"}
-        """
-        builders = {
-            "hive": self._create_iceberg_catalog_hive,
-            "hadoop": self._create_iceberg_catalog_hadoop,
-        }
-        builder = builders.get(catalog_type)
-        tools.assert_is_not_none(builder, "unknown iceberg catalog type: %s" % catalog_type)
-        return builder(catalog_name)
+        The dict mirrors the SQL ``PROPERTIES (...)`` block and is the only way
+        a case creates a catalog. ``${storage_props}`` is appended unless the
+        case passes its own credentials (any ``aws.*`` or ``fs.oss.*`` key), so
+        a catalog that does not want the test backend's credentials must pass
+        the properties it needs itself.
 
-    def _create_iceberg_catalog_hive(self, catalog_name):
+        An Iceberg catalog on a Hive metastore also gets a ``warehouse`` under
+        ``${storage_root}``, so a database created without a ``location`` lands
+        on the test backend instead of the metastore's own default warehouse.
+        tearDown removes that warehouse. Without a configured backend, as in the PR
+        pipeline, the metastore's default is kept: the case does not name
+        ``${storage_root}``, so it is still selected.
         """
-        Hive-metastore-backed iceberg catalog over OSS S3. Consumes:
-          ${iceberg_catalog_hive_metastore_uris}, ${oss_ak}, ${oss_sk},
-          ${oss_endpoint} — all shipped in [env] of the stock sr.conf.
-        An optional [replace] iceberg_catalog_hive_warehouse selects the
-        client-side warehouse for isolated HMS fixtures. Omit it to retain
-        the cluster's existing warehouse configuration.
-        """
-        sql = (
-            'create external catalog %s properties ('
-            '"type" = "iceberg", '
-            '"iceberg.catalog.type" = "hive", '
-            '"iceberg.catalog.hive.metastore.uris" = "%s", '
-            '"aws.s3.access_key" = "%s", '
-            '"aws.s3.secret_key" = "%s", '
-            '"aws.s3.endpoint" = "%s"'
-        ) % (catalog_name, self.iceberg_catalog_hive_metastore_uris,
-             self.oss_ak, self.oss_sk, self.oss_endpoint)
-        warehouse = getattr(self, "iceberg_catalog_hive_warehouse", "")
-        if warehouse:
-            sql += ', "warehouse" = %s' % json.dumps(warehouse)
-        sql += ')'
+        merged = dict(properties)
+        if self._storage_configured():
+            merged = storage_config.with_default_warehouse(catalog_name, properties, self.storage_root)
+        body = ",\n  ".join('"%s" = "%s"' % (key, value) for key, value in merged.items())
+        has_credentials = any(key.lower().startswith(("aws.", "fs.oss.")) for key in merged)
+        if not has_credentials:
+            body += ",\n  " + self.storage_props
+        sql = "create external catalog %s properties (\n  %s\n)" % (catalog_name, body)
         res = self.execute_sql(sql)
-        tools.assert_true(res["status"], "create hive iceberg catalog failed: %s" % res.get("msg"))
+        tools.assert_true(res["status"], "create catalog failed: %s" % res.get("msg"))
+        # Only once the catalog exists: a failed create may have hit another case's catalog of the same name.
+        if "warehouse" in merged and "warehouse" not in properties:
+            self.default_warehouses.append(merged["warehouse"])
 
-    def _create_iceberg_catalog_hadoop(self, catalog_name):
+    def _storage_configured(self):
+        """Whether ``${storage_root}`` names a real place: the PR pipeline leaves [env.oss] empty."""
+        return self.object_store_type != "oss" or bool(self.component_status.get("oss", {}).get("status"))
+
+    def create_hive_database(self, database_name):
+        """Create a database in a Hive catalog, on the test backend when there is one.
+
+        A Hive catalog has no ``warehouse`` property, so the database gets a
+        ``location`` under ``${storage_root}``, which tearDown removes. Without a
+        configured backend it lands in the metastore's default warehouse; a case that
+        wrote the location itself would be skipped there. The name must contain a
+        uuid, because it names the location.
         """
-        Local-disk hadoop iceberg catalog. Consumes:
-          ${iceberg_local_warehouse_root} + ${uuid0}.
-        ${iceberg_local_warehouse_root} is NOT shipped in sr.conf; local devs
-        wanting to run against hadoop-on-file add it to their [replace]:
-          iceberg_local_warehouse_root = /tmp/starrocks-sql-test/iceberg
-        The warehouse sub-directory is mkdir'd before FE initializes the
-        catalog, since Iceberg HadoopCatalog's FE-side validation expects the
-        warehouse path to exist.
-        """
-        warehouse = "%s/sql_test/%s" % (self.iceberg_local_warehouse_root, catalog_name)
-        os.makedirs(warehouse, exist_ok=True)
-        sql = (
-            'create external catalog %s properties ('
-            '"type" = "iceberg", '
-            '"iceberg.catalog.type" = "hadoop", '
-            '"iceberg.catalog.warehouse" = "file://%s")'
-        ) % (catalog_name, warehouse)
+        sql = "create database %s" % database_name
+        location = None
+        if self._storage_configured():
+            location = "%s/sqltest_warehouse/%s" % (self.storage_root, database_name.replace("`", "").split(".")[-1])
+            sql += ' properties ("location" = "%s")' % location
         res = self.execute_sql(sql)
-        tools.assert_true(res["status"], "create hadoop iceberg catalog failed: %s" % res.get("msg"))
+        tools.assert_true(res["status"], "create database failed: %s" % res.get("msg"))
+        if location:
+            self.default_warehouses.append(location)
+
+    def remove_default_warehouses(self):
+        """Remove what the case left in the warehouses assigned to it; a failure is only logged."""
+        while self.default_warehouses:
+            # The trailing slash keeps a catalog whose name merely starts with this one out of the prefix.
+            target = shlex.quote(self.default_warehouses.pop() + "/")
+            try:
+                code, output = self.execute_shell("%s rm -rf %s" % (self.storage_cli, target))
+                if code != 0:
+                    log.warning("remove warehouse %s error: %s" % (target, output))
+            except Exception as e:
+                log.warning("remove warehouse %s error: %s" % (target, e))
+
+    def require_object_storage_fixture(self, *locations):
+        """Skip a case whose preloaded fixture lives on an unconfigured store.
+
+        Component filtering only sees the ``${...}`` variables a case spells
+        out, so a case that passes an OSS fixture through a helper would run
+        with empty OSS settings and fail in the metastore instead of skipping.
+        """
+        oss_ready = all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint"))
+        for location in locations:
+            location = str(location)
+            if location.startswith("oss://") and not (oss_ready and self.object_store_type == "oss"):
+                raise SkipTest("fixture %s requires the CI object store" % location)
+            if location.startswith("s3://") and not oss_ready:
+                raise SkipTest("fixture %s requires object storage settings" % location)
+
+    def assert_files_view_masks_credentials(self, view_name):
+        """Assert SHOW CREATE VIEW masks the backend credentials.
+
+        An object-store view carries ``aws.s3.access_key``/``secret_key``; FE
+        prints both masked (``***``). A local view stores neither key, so the
+        local branch asserts the keys are absent instead.
+        """
+        res = self.execute_sql("show create view %s" % view_name)
+        tools.assert_true(res["status"], "show create view failed: %s" % res.get("msg"))
+        # execute_sql() already joins the rows into one newline-separated text.
+        text = str(res["result"])
+        for key, value in (("aws.s3.access_key", getattr(self, "oss_ak", "")),
+                           ("aws.s3.secret_key", getattr(self, "oss_sk", ""))):
+            if self.object_store_type == "local":
+                tools.assert_false(key in text, "local view definition contains %s" % key)
+                continue
+            masked = r'"%s"\s*=\s*\*\*\*' % re.escape(key)
+            tools.assert_true(re.search(masked, text) is not None,
+                              "view definition does not mask %s" % key)
+            if value and not value.startswith("${"):
+                tools.assert_false(value in text, "view definition exposes %s" % key)
 
     def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
         """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
-        # CLEANUP runs outside the normal statement UUID substitution.
+        # For CLEANUP blocks that name the warehouse as ${paimon_ddl_warehouse_id}.
         self.paimon_ddl_warehouse_id = warehouse_id
         properties = {"type": "paimon", "paimon.catalog.type": catalog_type}
         if catalog_type == "hive":
@@ -812,20 +1174,30 @@ class StarrocksSQLApiLib(object):
             os.makedirs(warehouse, exist_ok=True)
             properties["paimon.catalog.warehouse"] = "file://" + warehouse
         else:
-            if not all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint")):
-                raise SkipTest("Paimon DDL requires OSS settings or paimon_ddl_local_warehouse_root")
             warehouse_root = getattr(self, "paimon_ddl_warehouse_root", "") or (
-                "oss://%s/ci_catalog_test_data/paimon/tmp" % self.oss_bucket)
-            properties.update({
-                "paimon.catalog.warehouse": "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id),
-                "aws.s3.access_key": self.oss_ak,
-                "aws.s3.secret_key": self.oss_sk,
-                "aws.s3.endpoint": self.oss_endpoint,
-            })
-        sql = "create external catalog `%s` properties (%s)" % (
-            catalog_name, ", ".join('"%s" = "%s"' % (key, value) for key, value in properties.items()))
-        result = self.execute_sql(sql)
-        tools.assert_true(result["status"], "create Paimon DDL catalog failed: %s" % result.get("msg"))
+                "%s/ci_catalog_test_data/paimon/tmp" % self.storage_root.rstrip("/"))
+            properties["paimon.catalog.warehouse"] = "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id)
+        self.create_catalog(catalog_name, properties)
+
+    def skip_on_centos_be(self):
+        """Skip cases whose native dependency is omitted on CentOS 7 BE/CN builds (e.g. Paimon Lumina)."""
+        endpoints = []
+        for sql in ("show backends;", "show compute nodes;"):
+            res = self.execute_sql(sql, ori=True)
+            tools.assert_true(res["status"], res["msg"])
+            cols = {col[0]: idx for idx, col in enumerate(res["desc"])}
+            ip_idx = cols.get("IP", cols.get("Host", 1))
+            port_idx = cols.get("HttpPort", 4)
+            alive_idx = cols.get("Alive")
+            for row in res["result"]:
+                if alive_idx is not None and str(row[alive_idx]).lower() != "true":
+                    continue
+                endpoints.append((row[ip_idx], row[port_idx]))
+        tools.assert_true(len(endpoints) > 0, "no alive backends or compute nodes found")
+        for host, port in dict.fromkeys(endpoints):
+            page = self.get_http_request(f"http://{host}:{port}/", params={"raw": "1"})
+            if re.search(r"Build distributor id:\s*centos\b", page, re.IGNORECASE):
+                raise SkipTest("Skipped on CentOS BE/CN build")
 
     def assert_paimon_global_index_trace(self, query, required, forbidden):
         """Check positive and negative Global Index evidence from one planning run."""
@@ -887,7 +1259,8 @@ class StarrocksSQLApiLib(object):
                 raise AssertionError("cannot read Paimon query profile")
             profile = "\n".join(str(value) for row in result["result"] for value in row)
             if not re.search(r"^\s*-\s*PaimonNativeReader:", profile, re.MULTILINE):
-                raise AssertionError("executed query has no PaimonNativeReader profile section")
+                raise AssertionError("executed query %s has no PaimonNativeReader profile section; profile:\n%s"
+                                     % (query_id, profile))
         finally:
             self.execute_sql("SET enable_profile = %s" % str(enabled).lower(), True)
             self.execute_sql("SET enable_async_profile = %s" % str(asynchronous).lower(), True)
@@ -978,10 +1351,16 @@ class StarrocksSQLApiLib(object):
             file_path_list.append(os.path.join(data_path, file_name))
         return file_path_list
 
-    def execute_sql(self, sql, ori=False, conn=None):
-        """execute query"""
+    def execute_sql(self, sql, ori=False, conn=None, lib: BaseConnectionLib = None):
+        """execute query
+
+        `conn` is a raw connection wrapped in the case's protocol; `lib` is a connection lib used as is
+        (observer: always talks MySQL, even in an Arrow Flight case).
+        """
         try:
-            if conn is None:
+            if lib is not None:
+                conn: BaseConnectionLib = lib
+            elif conn is None:
                 conn: BaseConnectionLib = self.mysql_lib
             else:
                 conn: BaseConnectionLib = self.mysql_lib.wrapper(conn)
@@ -1223,7 +1602,13 @@ class StarrocksSQLApiLib(object):
         log.info("shell cmd: %s" % shell_cmd)
 
         cmd_res = subprocess.run(
-            shell_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=120, shell=True
+            shell_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            timeout=120,
+            shell=True,
+            env=dict(os.environ, **STORAGE_ENV),
         )
 
         log.info("shell result: code: %s, stdout: %s" % (cmd_res.returncode, cmd_res.stdout))
@@ -1475,6 +1860,31 @@ class StarrocksSQLApiLib(object):
             # pretreatment actual res
             actual_res, actual_res_log = self.pretreatment_res(actual_res)
 
+        elif statement.startswith(OBSERVER_FLAG):
+            # The other FE's connection is per case, threads cannot share it.
+            tools.assert_is_none(conn, "observer: is not supported inside CONCURRENCY")
+            statement = statement[len(OBSERVER_FLAG) :]
+            if statement.startswith(ORDER_FLAG):
+                order = True
+                statement = statement[len(ORDER_FLAG) :]
+            elif statement.startswith(UNORDERED_FLAG):
+                unordered = True
+                statement = statement[len(UNORDERED_FLAG) :]
+
+            # analyse var set
+            var, statement = self.analyse_var(statement, thread_key=var_key)
+            self_print("[OBSERVER]: %s" % statement)
+            log.info("[%s] OBSERVER: %s" % (sql_id, statement))
+            actual_res = self.observer_execute_sql(statement)
+
+            if record_mode:
+                self.treatment_record_res(statement, actual_res, res_container, sort_rows=unordered)
+
+            actual_res = actual_res["result"] if actual_res["status"] else "E: %s" % str(actual_res["msg"])
+
+            # pretreatment actual res
+            actual_res, actual_res_log = self.pretreatment_res(actual_res)
+
         # execute command in files
         elif statement.startswith(SHELL_FLAG):
             statement = statement[len(SHELL_FLAG) :]
@@ -1527,6 +1937,8 @@ class StarrocksSQLApiLib(object):
                 self._remember_alter((statement, conn, alter_key))
 
             actual_res = self.execute_sql(statement, conn=conn)
+            if conn is None:
+                self.observer_session_changed(statement)
             self_print(statement)
 
             if record_mode:
@@ -1873,6 +2285,13 @@ class StarrocksSQLApiLib(object):
     def save_r_into_file(self, part=False):
         """save r into file from db"""
         self.connect_starrocks()
+        exists = self.execute_sql("show databases like '%s'" % T_R_DB, True)
+        if exists["status"] and not exists["result"]:
+            # The first saved case creates the db: none was saved when every case was skipped.
+            # Leave the R files as they are.
+            self_print("No case result was recorded, R files are left unchanged", ColorEnum.YELLOW)
+            self.close_starrocks()
+            return
         use_res = self.use_database(T_R_DB)
         tools.assert_true(use_res["status"], "use db: [%s] error" % T_R_DB)
 
@@ -2654,11 +3073,15 @@ class StarrocksSQLApiLib(object):
                               "assert mv %s mvToRefreshPartitions should not be in plan: %s" % (mv_name, json_result))
         return True
 
-    def check_hit_materialized_view(self, query, *expects):
+    def check_hit_materialized_view(self, query, *expects, wait_for_refresh=True):
         """
-        assert mv_name is hit in query
+        Assert every expected marker is present in the query plan.
+
+        Skip the wait only after waiting for and verifying the same synchronous MV
+        in the same session and data state, with no intervening writes.
         """
-        time.sleep(1)
+        if wait_for_refresh:
+            time.sleep(1)
         sql = "explain %s" % (query)
         res = self.retry_execute_sql(sql, True)
         if not res["status"]:
@@ -3328,20 +3751,29 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
                 return ""
             time.sleep(1)
 
-    def wait_submit_task_ready(self, task_name):
+    def wait_submit_task_ready(self, task_name, timeout=300):
         """
-        wait submit task ready
+        wait until the run of a submitted task reaches a finish state
+
+        information_schema.task_runs can briefly return no row for a run that exists: the FE collects
+        pending, running and history runs one after another without a lock, and the scheduler moves a
+        run from pending to running (and the executor from running to history) as two separate steps.
+        A query that lands between them sees none of the three, so an empty result means "look again",
+        not "finished".
         """
-        status = ""
-        while True:
-            sql = "select STATE from information_schema.task_runs where TASK_NAME = '%s'" % task_name
+        sql = "select STATE from information_schema.task_runs where TASK_NAME = '%s'" % task_name
+        deadline = time.monotonic() + timeout
+        state = None
+        while time.monotonic() < deadline:
             res = self.execute_sql(sql, True)
             if not res["status"]:
-                tools.assert_true(False, "acquire task state error")
-            state = res["result"][0][0]
-            if state != "RUNNING" and state != "PENDING" and state != "SUBMITTED":
-                return ""
+                tools.assert_true(False, "acquire task state error: %s" % res["msg"])
+            if len(res["result"]) > 0:
+                state = res["result"][0][0]
+                if state not in ("RUNNING", "PENDING", "SUBMITTED"):
+                    return ""
             time.sleep(1)
+        tools.assert_true(False, "task %s not finished in %ss, last state: %s" % (task_name, timeout, state))
 
     def wait_until_has_queries(self, timeout_sec=60):
         """
@@ -3745,6 +4177,35 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
             timeout -= 1
         else:
             tools.assert_true(False, "wait compaction timeout")
+
+    def wait_no_running_compaction(self, table_name: str, timeout: int = 60):
+        """Wait until the FE no longer tracks a compaction job of table_name as running.
+
+        A compaction becomes visible before CompactionScheduler drops its job on the next 1s loop, and
+        until then every loop resets the partition's priority. An ALTER TABLE ... COMPACT sent in that
+        window is wiped and never runs, so call this before compacting a table again. A running job has
+        no FinishTime in SHOW PROC '/compactions'.
+        """
+        res = self.execute_sql("SELECT DATABASE()", True)
+        tools.assert_true(res["status"], f'Fail to read current database, error=[{res["msg"]}]')
+        tools.assert_true(res["result"] and res["result"][0][0], "No current database selected")
+        partition_prefix = f"{res['result'][0][0]}.{table_name}."
+        empty_values = (None, "", "NULL", "None")
+        deadline = time.monotonic() + timeout
+        while True:
+            res = self.execute_sql("SHOW PROC '/compactions'", True)
+            tools.assert_true(res["status"], f'Fail to read compactions, error=[{res["msg"]}]')
+            columns = [col[0] for col in res["desc"]]
+            rows = [dict(zip(columns, values)) for values in res["result"]]
+            running = [
+                row for row in rows if row["Partition"].startswith(partition_prefix) and row["FinishTime"] in empty_values
+            ]
+            if not running:
+                return
+            tools.assert_true(
+                time.monotonic() < deadline, f"Compaction of {table_name} still running after {timeout}s: {running}"
+            )
+            time.sleep(0.5)
 
     def wait_compaction_committed(self, table_name: str, version_before, timeout: int = 60):
         """Block until a compaction of `table_name` commits, i.e. until the tablet's visible
@@ -4222,6 +4683,37 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
                 "assert expect %s is not found in plan:\n %s" % (expect, plan_string),
             )
 
+    def assert_explain_costs_cardinality_between(self, query, low, high):
+        """
+        assert every scan node's estimated cardinality in explain costs (`cardinality=N`, or `cardinality: N` as an
+        HDFS scan prints it) lies in [low, high]; the cardinalities of the other nodes are not checked.
+        For an estimate that may legitimately move within bounds (e.g. a predicate left to a default selectivity),
+        where pinning the exact number makes the case brittle.
+        """
+        sql = "explain costs %s" % query
+        res = self.execute_sql(sql, True)
+        plan_string = "\n".join(item[0] for item in res["result"])
+        # split the plan into node blocks at the node headers (`  0:HdfsScanNode`, `  |----3:EXCHANGE`) and read the
+        # first cardinality of each scan node's block
+        cardinalities = []
+        in_scan = False
+        for line in plan_string.split("\n"):
+            header = re.match(r"^[\s|-]*\d+:(\S+)", line)
+            if header:
+                in_scan = header.group(1).endswith("ScanNode")
+                continue
+            if in_scan:
+                found = re.search(r"cardinality(?:=|: )(\d+)", line)
+                if found:
+                    cardinalities.append(int(found.group(1)))
+                    in_scan = False
+        tools.assert_true(len(cardinalities) > 0, "no scan cardinality found in plan:\n %s" % plan_string)
+        for cardinality in cardinalities:
+            tools.assert_true(
+                low <= cardinality <= high,
+                "cardinality %d is not in [%d, %d] in plan:\n %s" % (cardinality, low, high, plan_string),
+            )
+
     def get_col_stats_from_explain_costs(self, query, col_name):
         """
         Run EXPLAIN COSTS and return the column statistics line for the given column.
@@ -4241,8 +4733,9 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         """
         Execute `query` with profiling enabled and return the StatsSource recorded in the query
         profile for the scan whose table label ends with `table` (the label is the qualified table
-        name, e.g. 'catalog.db.tbl', so passing just 'tbl' is enough). Returns one of
-        NONE / ANALYZE / TABLE_METADATA, or None if no matching StatsSource entry is found.
+        name, e.g. 'catalog.db.tbl', so passing just 'tbl' is enough). Returns the name of the source
+        (NONE / TABLE_METADATA / TABLE_METADATA_WITH_ANALYZE / ANALYZE / ANALYZE_PARTITIONS), or None if no
+        matching StatsSource entry is found.
         """
         # Enable synchronous profile so it is available immediately after the query returns.
         self.execute_sql("set enable_profile = true", True)
@@ -4260,7 +4753,7 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         # StatsSource entries render as "- <qualified_table_name>: <SOURCE>" under the
         # "StatsSource:" section of the profile.
         for line in profile_text.split("\n"):
-            m = re.match(r"-\s+(\S+):\s+(NONE|ANALYZE|TABLE_METADATA)\s*$", line.strip())
+            m = re.match(r"-\s+(\S+):\s+([A-Z_]+)\s*$", line.strip())
             if m and (m.group(1) == table or m.group(1).endswith("." + table)):
                 return m.group(2)
         return None
@@ -4268,7 +4761,7 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
     def assert_stats_source(self, query, table, expect_source):
         """
         Assert the StatsSource of the scan on `table` in the query profile of `query`
-        equals `expect_source` (one of NONE / ANALYZE / TABLE_METADATA).
+        equals `expect_source` (a StatsSource name, e.g. TABLE_METADATA_WITH_ANALYZE).
         """
         actual = self.get_query_stats_source(query, table)
         tools.assert_equal(
@@ -4388,8 +4881,25 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
     def execute_prepared_sql(self, sql, params):
         return self.mysql_prepared_stmt_lib.execute_prepared(sql, params)
 
+    def execute_prepared_sql_again(self, params):
+        """
+        run the statement of the last execute_prepared_sql() again without preparing it again
+        """
+        return self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+
     def execute_with_prepared_connection(self, sql):
         return self.mysql_prepared_stmt_lib.execute(sql)
+
+    def assert_execute_prepared_sql_again_fails(self, params, expect):
+        """
+        run the statement of the last execute_prepared_sql() again and assert that it fails with that message
+        """
+        try:
+            res = self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+        except mysql.connector.Error as e:
+            tools.assert_in(expect, str(e))
+        else:
+            tools.assert_true(False, "expected the error '%s', but the query returned %s" % (expect, res))
 
     def assert_trace_times_contains(self, query, *expects):
         """

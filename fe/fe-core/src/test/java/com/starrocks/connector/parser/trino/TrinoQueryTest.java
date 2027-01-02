@@ -88,7 +88,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DECIMAL128(22,0)) + 1.234");
 
         sql = "select v1 - v2 * 10 / 5 from t0";
-        assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DOUBLE) - CAST(2: v2 * 10 AS DOUBLE) / 5.0");
+        assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DOUBLE) - (CAST(2: v2 * 10 AS DOUBLE) / 5.0)");
     }
 
     @Test
@@ -495,6 +495,9 @@ public class TrinoQueryTest extends TrinoTestBase {
 
         sql = "select map(array[1,2,3],array['a','b','c']);";
         assertPlanContains(sql, "map_from_arrays([1,2,3], ['a','b','c'])");
+
+        sql = "select map_from_entries(array[row(1, 'a'), row(2, 'b')]);";
+        assertPlanContains(sql, "map_from_entries([row(1, 'a'),row(2, 'b')])");
 
         sql = "select map_filter(map(array[10, 20, 30], array['a', NULL, 'c']), (k, v) -> v IS NOT NULL);";
         assertPlanContains(sql, "map_filter(map_from_arrays([10,20,30], ['a',NULL,'c']), " +
@@ -1111,6 +1114,26 @@ public class TrinoQueryTest extends TrinoTestBase {
     }
 
     @Test
+    public void testTryUrlDecode() throws Exception {
+        assertPlanContains("select try(url_decode(ta)) from tall", "try_url_decode(1: ta)");
+        assertPlanContains("select TRY(URL_DECODE(ta)) from tall", "try_url_decode(1: ta)");
+        assertPlanContains("select coalesce(try(url_decode(ta)), ta) from tall",
+                "coalesce(try_url_decode(1: ta), 1: ta)");
+        assertPlanContains("select try(try(url_decode(ta))) from tall", "try_url_decode(1: ta)");
+        assertPlanContains("select try(url_decode('bad% P'))", "try_url_decode('bad% P')");
+        assertPlanContains("select coalesce(try(url_decode(case when lower(ta) in ('', 'none') " +
+                "then null else ta end)), ta) from tall", "try_url_decode(");
+
+        // Only a direct URL decoder is handled; bare calls and unrelated TRY forms keep their behavior.
+        String barePlan = getFragmentPlan("select url_decode(ta) from tall");
+        Assertions.assertTrue(barePlan.contains("url_decode(1: ta)"));
+        Assertions.assertFalse(barePlan.contains("try_url_decode"));
+        String nestedPlan = getFragmentPlan("select try(lower(url_decode(ta))) from tall");
+        Assertions.assertTrue(nestedPlan.contains("lower(url_decode(1: ta))"));
+        Assertions.assertFalse(nestedPlan.contains("try_url_decode"));
+    }
+
+    @Test
     public void testUnaryExpression() throws Exception {
         String sql = "select -abs(1);";
         assertPlanContains(sql, "-1 * CAST(abs(1) AS INT)");
@@ -1305,7 +1328,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 2> : floor(random() * 100.0)");
 
         sql = "select rand(10, 100);";
-        assertPlanContains(sql, "floor(random() * 90.0 + 10.0)");
+        assertPlanContains(sql, "floor((random() * 90.0) + 10.0)");
 
         sql = "select random();";
         assertPlanContains(sql, "<slot 2> : random()");
@@ -1314,7 +1337,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 2> : floor(random() * 100.0)");
 
         sql = "select rand(10, 100);";
-        assertPlanContains(sql, "<slot 2> : floor(random() * 90.0 + 10.0)");
+        assertPlanContains(sql, "<slot 2> : floor((random() * 90.0) + 10.0)");
     }
 
     @Test

@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <climits>
 
 #include "base/debug/trace.h"
@@ -42,6 +43,8 @@
 #include "storage/lake/tablet_range_helper.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_write_log_manager.h"
+#include "storage/lake/vacuum.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 
 namespace starrocks::lake {
@@ -423,19 +426,67 @@ void collect_idg_orphan_files(const IndexDeltaGroupMetadataPB& old_idg_meta,
     }
 }
 
+// Rowset IDs are allocated in increasing order, so inputs below the ID of every rowset in |metadata| have been
+// replaced, not lost.
+bool input_rowsets_replaced(const TxnLogPB_OpCompaction& op, const TabletMetadataPB& metadata) {
+    if (op.input_rowsets().empty()) {
+        return false;
+    }
+    if (metadata.rowsets().empty()) {
+        return true;
+    }
+    // Fast path for a compaction that still applies, the common case: a rowset whose ID is not above the first input is
+    // not above the largest input either.
+    if (metadata.rowsets(0).id() <= op.input_rowsets(0)) {
+        return false;
+    }
+    const uint32_t max_input_id = *std::max_element(op.input_rowsets().begin(), op.input_rowsets().end());
+    return std::all_of(metadata.rowsets().begin(), metadata.rowsets().end(),
+                       [&](const RowsetMetadataPB& rowset) { return rowset.id() > max_input_id; });
+}
+
 } // namespace
+
+// A full replication from a shared-nothing cluster replaces all rowsets of the tablet with new ones numbered from
+// next_rowset_id. A compaction planned before it finds none of its input rowsets at publish, and can apply neither
+// now nor on a retry. Drop it, as cross-publish drops a compaction it cannot apply: the version publishes as a no-op,
+// and the output files, which only this compaction wrote, are deleted.
+bool TxnLogApplier::drop_compaction_with_replaced_inputs(const Tablet& tablet, const TxnLogPB& log,
+                                                         const TabletMetadataPB& metadata) {
+    bool replaced;
+    if (log.has_op_compaction()) {
+        replaced = input_rowsets_replaced(log.op_compaction(), metadata);
+    } else {
+        const auto& subtasks = log.op_parallel_compaction().subtask_compactions();
+        replaced = !subtasks.empty() && std::all_of(subtasks.begin(), subtasks.end(), [&](const auto& subtask) {
+            return input_rowsets_replaced(subtask, metadata);
+        });
+    }
+    if (!replaced) {
+        return false;
+    }
+    auto output_files = tablet_reshard_helper::collect_compaction_output_files(log, tablet.tablet_mgr());
+    LOG(WARNING) << "Drop compaction whose input rowsets were all replaced, tablet=" << log.tablet_id()
+                 << " txn=" << log.txn_id() << ", delete " << output_files.size() << " output file(s): ["
+                 << JoinStrings(output_files, ", ") << "]";
+    delete_files_async(std::move(output_files));
+    observe_no_op_apply();
+    return true;
+}
 
 class PrimaryKeyTxnLogApplier : public TxnLogApplier {
 public:
     PrimaryKeyTxnLogApplier(const Tablet& tablet, MutableTabletMetadataPtr metadata, int64_t new_version,
-                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata)
+                            bool rebuild_pindex, bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                            bool enable_tablet_write_log)
             : _tablet(tablet),
               _metadata(std::move(metadata)),
               _base_metadata(std::move(base_metadata)),
               _base_version(_metadata->version()),
               _new_version(new_version),
               _builder(_tablet, _metadata),
-              _rebuild_pindex(rebuild_pindex) {
+              _rebuild_pindex(rebuild_pindex),
+              _enable_tablet_write_log(enable_tablet_write_log) {
         // The index rebuild and the delete vector lookups would ignore any other metadata and read the base
         // version back from storage.
         DCHECK(_base_metadata == nullptr ||
@@ -518,15 +569,17 @@ public:
             }
             RETURN_IF_ERROR(check_and_recover([&]() { return apply_write_log(log.op_write(), log.txn_id()); }));
         }
-        if (log.has_op_compaction()) {
+        if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(
                     check_and_recover([&]() { return apply_compaction_log(log.op_compaction(), log.txn_id()); }));
-            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
+            // Only when the compaction applied: a dropped one leaves its input rowsets in place.
+            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0 &&
+                !_check_input_rowsets_exist(log.op_compaction())) {
                 _metadata->set_last_base_compaction_time(
                         std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
             }
         }
-        if (log.has_op_parallel_compaction()) {
+        if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(check_and_recover(
                     [&]() { return apply_parallel_compaction_log(log.op_parallel_compaction(), log.txn_id()); }));
         }
@@ -626,7 +679,7 @@ public:
                                                          /*wait_inflight_flushes=*/_index_rebuilt));
             _tablet.primary_key_mgr()->update_index_cache_size(_index_entry);
             // Record publish-phase SST flush stats
-            if (config::enable_tablet_write_log) {
+            if (config::enable_tablet_write_log || _enable_tablet_write_log) {
                 int32_t sst_count = _index_entry->value().publish_sst_flush_count();
                 int64_t sst_bytes = _index_entry->value().publish_sst_flush_bytes();
                 if (sst_count > 0) {
@@ -758,21 +811,76 @@ private:
     Status apply_compaction_log(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id) {
         if (op_compaction.input_rowsets().empty()) {
             DCHECK(!op_compaction.has_output_rowset() || op_compaction.output_rowset().num_rows() == 0);
-            // Apply the compaction operation to the cloud native pk index.
-            // This ensures that the pk index is updated with the compaction changes.
-            _builder.remove_compacted_sst(op_compaction);
             if (op_compaction.input_sstables().empty()) {
                 return Status::OK();
             }
             RETURN_IF_ERROR(prepare_primary_index());
-            RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op_compaction));
-            return Status::OK();
+            return apply_sstable_compaction(op_compaction, txn_id);
         }
         RETURN_IF_ERROR(prepare_primary_index());
+
+        // The compaction can have merged index sstables too. An index rebuild published since it was planned replaced
+        // them and left its input rowsets, but a full replication can bring other rowsets under the same ids. Its
+        // output is not safe to apply then: drop all of it, and leave the work to a later compaction.
+        if (!op_compaction.input_sstables().empty() && !_index_entry->value().has_compaction_inputs(op_compaction)) {
+            drop_compaction_with_replaced_sstables(op_compaction, txn_id);
+            return Status::OK();
+        }
 
         // Single output compaction
         return _tablet.primary_key_mgr()->publish_primary_compaction(op_compaction, txn_id, _metadata, _tablet,
                                                                      _index_entry, &_builder, _base_version);
+    }
+
+    // Applies the sstables of an index compaction to the primary index. A full replication from a shared-nothing
+    // cluster, or an index rebuild, replaces every sstable of the tablet, so an index compaction planned before it
+    // finds none of its input sstables in the index and can never apply. It is dropped then.
+    Status apply_sstable_compaction(const TxnLogPB_OpCompaction& op, int64_t txn_id) {
+        bool applied = true;
+        RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op, &applied));
+        if (applied) {
+            _builder.remove_compacted_sst(op);
+        } else {
+            drop_compaction_with_replaced_sstables(op, txn_id);
+        }
+        return Status::OK();
+    }
+
+    // Drops |op|, none of whose input sstables is in the index. Its index files and rows mapper, which only it wrote,
+    // go to orphan_files: vacuum deletes them after this metadata is written. Deleting them right away is not safe: a
+    // retry that rebuilds the index replays the logs of versions whose metadata may already be written and reference
+    // them. For the same reason they are stamped with the base version of this publish, so that vacuum keeps them
+    // while a version from the base version up to, but not including, the new version is retained, as it keeps the
+    // sstables the index rebuild hands to it.
+    //
+    // Its output segments are left to a full vacuum, which checks all references. Whether the compaction is dropped
+    // depends on whether the index was rebuilt after it was planned, by this publish or an earlier one, and an earlier
+    // attempt of the same versions may not have rebuilt it. That attempt applied the compaction and may have written
+    // a later version, which the retry of that version adopts as it is. A publish cannot rule that out: it does not
+    // know how far the batch of an earlier attempt reached, and that attempt may still be running on another node.
+    // Losing an sstable of such a version only fails its publishes until the index is rebuilt; losing a segment loses
+    // data.
+    void drop_compaction_with_replaced_sstables(const TxnLogPB_OpCompaction& op, int64_t txn_id) {
+        const int first_orphan = _metadata->orphan_files_size();
+        TxnLogPB_OpCompaction dropped(op);
+        std::vector<std::string> kept_segments;
+        for (const auto& segment : op.output_rowset().segment_metas()) {
+            kept_segments.push_back(segment.filename());
+        }
+        dropped.clear_output_rowset();
+        _builder.apply_opcompaction_with_conflict(dropped);
+        std::vector<std::string> orphans;
+        for (int i = first_orphan; i < _metadata->orphan_files_size(); i++) {
+            auto* file = _metadata->mutable_orphan_files(i);
+            file->set_version(_base_version);
+            orphans.push_back(file->name());
+        }
+        StorageMetrics::instance()->lake_pk_index_compaction_dropped_total.increment(1);
+        LOG(WARNING) << "Drop index compaction whose input sstables were all replaced, tablet=" << _tablet.id()
+                     << " txn=" << txn_id << ", input rowsets kept: " << op.input_rowsets_size() << ", orphan "
+                     << orphans.size() << " output file(s): [" << JoinStrings(orphans, ", ")
+                     << "], output segments left to a full vacuum: " << kept_segments.size() << " ["
+                     << JoinStrings(kept_segments, ", ") << "]";
     }
 
     // Apply parallel compaction log: process multiple subtask compactions
@@ -804,7 +912,8 @@ private:
             // - Primary index and metadata are updated
             RETURN_IF_ERROR(_tablet.primary_key_mgr()->publish_primary_compaction(
                     subtask_op, txn_id, _metadata, _tablet, _index_entry, &_builder, _base_version));
-            applied_rowsets = true;
+            // The subtask can still be dropped on a conflict there, which leaves its input rowsets in place.
+            applied_rowsets |= !_check_input_rowsets_exist(subtask_op);
         }
 
         // Apply unified SST compaction results (if any)
@@ -822,8 +931,7 @@ private:
             for (const auto& output_sst : op_parallel.output_sstables()) {
                 sst_op.add_output_sstables()->CopyFrom(output_sst);
             }
-            RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, sst_op));
-            _builder.remove_compacted_sst(sst_op);
+            RETURN_IF_ERROR(apply_sstable_compaction(sst_op, txn_id));
         }
 
         // Cleanup orphan lcrm files from merged large rowset split subtasks
@@ -1098,6 +1206,9 @@ private:
     // Table/partition IDs extracted from txn_logs during apply (for publish SST logging)
     int64_t _table_id{0};
     int64_t _partition_id{0};
+    // The table's enable_tablet_write_log property from the publish request: record the publish SST flush
+    // even when config::enable_tablet_write_log is off.
+    bool _enable_tablet_write_log = false;
 };
 
 class NonPrimaryKeyTxnLogApplier : public TxnLogApplier {
@@ -1120,14 +1231,14 @@ public:
         if (log.has_op_write()) {
             RETURN_IF_ERROR(apply_write_log(log.op_write(), log.txn_id()));
         }
-        if (log.has_op_compaction()) {
+        if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(apply_compaction_log(log.op_compaction()));
             if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
                 _metadata->set_last_base_compaction_time(
                         std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
             }
         }
-        if (log.has_op_parallel_compaction()) {
+        if (log.has_op_parallel_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(apply_parallel_compaction_log(log.op_parallel_compaction()));
             if (log.op_parallel_compaction().subtask_compactions_size() > 0 &&
                 log.op_parallel_compaction().base_compaction_time() > 0) {
@@ -1468,6 +1579,12 @@ private:
 
             if (has_output_rowset) {
                 (*_metadata->mutable_rowset_to_schema())[output_rowset_id] = output_rowset_schema_id;
+                // Input rowsets without a mapping use the current schema, which the cleanup below may have dropped in
+                // an earlier compaction.
+                if (_metadata->historical_schemas().count(output_rowset_schema_id) <= 0) {
+                    DCHECK_EQ(_metadata->schema().id(), output_rowset_schema_id);
+                    (*_metadata->mutable_historical_schemas())[output_rowset_schema_id].CopyFrom(_metadata->schema());
+                }
             }
 
             std::unordered_set<int64_t> schema_id;
@@ -1662,10 +1779,12 @@ private:
 
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
-                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata) {
+                                                   bool skip_write_tablet_metadata, TabletMetadataPtr base_metadata,
+                                                   bool enable_tablet_write_log) {
     if (metadata->schema().keys_type() == PRIMARY_KEYS) {
         return std::make_unique<PrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version, rebuild_pindex,
-                                                         skip_write_tablet_metadata, std::move(base_metadata));
+                                                         skip_write_tablet_metadata, std::move(base_metadata),
+                                                         enable_tablet_write_log);
     }
     return std::make_unique<NonPrimaryKeyTxnLogApplier>(tablet, std::move(metadata), new_version,
                                                         skip_write_tablet_metadata);

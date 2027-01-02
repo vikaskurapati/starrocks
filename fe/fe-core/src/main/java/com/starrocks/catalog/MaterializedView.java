@@ -57,6 +57,23 @@ import com.starrocks.persist.ExpressionSerializedObject;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.AsyncRefreshContextPB;
+import com.starrocks.persist.proto.BasePartitionInfoPB;
+import com.starrocks.persist.proto.BaseTableInfoListPB;
+import com.starrocks.persist.proto.BaseTableInfoPB;
+import com.starrocks.persist.proto.BaseTableInfoTvrVersionRangePB;
+import com.starrocks.persist.proto.BaseTableInfoVisibleVersionsPB;
+import com.starrocks.persist.proto.BaseTableVisibleVersionsPB;
+import com.starrocks.persist.proto.MaterializedViewCorePB;
+import com.starrocks.persist.proto.MaterializedViewPB;
+import com.starrocks.persist.proto.MvPartitionRefBaseTablePartitionsPB;
+import com.starrocks.persist.proto.MvRefreshSchemePB;
+import com.starrocks.persist.proto.PartitionExprMappingPB;
+import com.starrocks.persist.proto.PartitionVisibleVersionPB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
@@ -92,13 +109,17 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.ivm.common.IvmOpUtils;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
+import com.starrocks.sql.parser.CaseInsensitiveStream;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.sql.parser.StarRocksLexer;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.Type;
 import com.starrocks.warehouse.Warehouse;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.collections4.MapUtils;
@@ -324,6 +345,28 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
                     ", fileNumber=" + fileNumber +
                     '}';
         }
+
+        public static BasePartitionInfo fromProto(BasePartitionInfoPB pb) {
+            BasePartitionInfo info = new BasePartitionInfo(pb.getId(), pb.hasVersion() ? pb.getVersion() : 0,
+                    pb.hasLastRefreshTime() ? pb.getLastRefreshTime() : 0);
+            if (pb.hasExtLastFileModifiedTime()) {
+                info.extLastFileModifiedTime = pb.getExtLastFileModifiedTime();
+            }
+            if (pb.hasFileNumber()) {
+                info.fileNumber = pb.getFileNumber();
+            }
+            return info;
+        }
+
+        public BasePartitionInfoPB toProto() {
+            return BasePartitionInfoPB.newBuilder()
+                    .setId(id)
+                    .setVersion(version)
+                    .setLastRefreshTime(lastRefreshTime)
+                    .setExtLastFileModifiedTime(extLastFileModifiedTime)
+                    .setFileNumber(fileNumber)
+                    .build();
+        }
     }
 
     public static class AsyncRefreshContext {
@@ -524,6 +567,128 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
             arc.timeUnit = this.timeUnit;
             return arc;
         }
+
+        private static Map<String, BasePartitionInfo> partitionVersionsFromProto(List<PartitionVisibleVersionPB> versions) {
+            // Insertion-ordered, as GSON delivers it.
+            Map<String, BasePartitionInfo> result = Maps.newLinkedHashMap();
+            for (PartitionVisibleVersionPB partition : versions) {
+                if (!partition.hasPartitionName() || !partition.hasInfo()) {
+                    LOG.warn("Skipping MV partition version with a missing name or version info");
+                    continue;
+                }
+                result.put(partition.getPartitionName(), BasePartitionInfo.fromProto(partition.getInfo()));
+            }
+            return result;
+        }
+
+        private static List<PartitionVisibleVersionPB> partitionVersionsToProto(Map<String, BasePartitionInfo> versions) {
+            List<PartitionVisibleVersionPB> result = new ArrayList<>(versions.size());
+            for (Map.Entry<String, BasePartitionInfo> entry : ProtoMaps.withoutNullValues(versions).entrySet()) {
+                result.add(PartitionVisibleVersionPB.newBuilder().setPartitionName(entry.getKey())
+                        .setInfo(entry.getValue().toProto()).build());
+            }
+            return result;
+        }
+
+        public static AsyncRefreshContext fromProto(AsyncRefreshContextPB pb) {
+            // The same constructor GSON uses; the maps it creates are filled in place.
+            AsyncRefreshContext context = new AsyncRefreshContext();
+            for (BaseTableVisibleVersionsPB versions : pb.getBaseTableVisibleVersionMapList()) {
+                context.baseTableVisibleVersionMap.put(versions.getBaseTableId(),
+                        partitionVersionsFromProto(versions.getPartitionsList()));
+            }
+            for (BaseTableInfoVisibleVersionsPB versions : pb.getBaseTableInfoVisibleVersionMapList()) {
+                if (!versions.hasBaseTable()) {
+                    LOG.warn("Skipping MV partition versions without a base table");
+                    continue;
+                }
+                context.baseTableInfoVisibleVersionMap.put(BaseTableInfo.fromProto(versions.getBaseTable()),
+                        partitionVersionsFromProto(versions.getPartitionsList()));
+            }
+            for (MvPartitionRefBaseTablePartitionsPB partitions : pb.getMvPartitionNameRefBaseTablePartitionMapList()) {
+                context.mvPartitionNameRefBaseTablePartitionMap.put(partitions.getMvPartitionName(),
+                        Sets.newLinkedHashSet(partitions.getBaseTablePartitionNamesList()));
+            }
+            restoreVersionRanges(pb.getBaseTableInfoTvrVersionRangeMapList(), context.baseTableInfoTvrDeltaMap);
+            restoreVersionRanges(pb.getTempBaseTableInfoTvrVersionRangeMapList(), context.tempBaseTableInfoTvrDeltaMap);
+            if (pb.hasTempTvrOwnerStartTaskRunId()) {
+                context.tempTvrOwnerStartTaskRunId = pb.getTempTvrOwnerStartTaskRunId();
+            }
+            if (pb.hasDefineStartTime()) {
+                context.defineStartTime = pb.getDefineStartTime();
+            }
+            if (pb.hasStartTime()) {
+                context.startTime = pb.getStartTime();
+            }
+            if (pb.hasStep()) {
+                context.step = pb.getStep();
+            }
+            if (pb.hasTimeUnit()) {
+                context.timeUnit = pb.getTimeUnit();
+            }
+            return context;
+        }
+
+        public AsyncRefreshContextPB toProto() {
+            AsyncRefreshContextPB.Builder builder = AsyncRefreshContextPB.newBuilder()
+                    .setDefineStartTime(defineStartTime)
+                    .setStartTime(startTime)
+                    .setStep(step);
+            for (Map.Entry<Long, Map<String, BasePartitionInfo>> entry :
+                    ProtoMaps.withoutNullValues(baseTableVisibleVersionMap).entrySet()) {
+                BaseTableVisibleVersionsPB.Builder versions = BaseTableVisibleVersionsPB.newBuilder()
+                        .setBaseTableId(entry.getKey());
+                for (PartitionVisibleVersionPB partition : partitionVersionsToProto(entry.getValue())) {
+                    versions.addPartitions(partition);
+                }
+                builder.addBaseTableVisibleVersionMap(versions);
+            }
+            for (Map.Entry<BaseTableInfo, Map<String, BasePartitionInfo>> entry :
+                    ProtoMaps.withoutNullValues(baseTableInfoVisibleVersionMap).entrySet()) {
+                BaseTableInfoVisibleVersionsPB.Builder versions = BaseTableInfoVisibleVersionsPB.newBuilder()
+                        .setBaseTable(entry.getKey().toProto());
+                for (PartitionVisibleVersionPB partition : partitionVersionsToProto(entry.getValue())) {
+                    versions.addPartitions(partition);
+                }
+                builder.addBaseTableInfoVisibleVersionMap(versions);
+            }
+            for (Map.Entry<String, Set<String>> entry :
+                    ProtoMaps.withoutNullValues(mvPartitionNameRefBaseTablePartitionMap).entrySet()) {
+                builder.addMvPartitionNameRefBaseTablePartitionMap(MvPartitionRefBaseTablePartitionsPB.newBuilder()
+                        .setMvPartitionName(entry.getKey())
+                        .addAllBaseTablePartitionNames(ProtoLists.nonNullValues(entry.getValue())));
+            }
+            for (Map.Entry<BaseTableInfo, TvrVersionRange> entry :
+                    ProtoMaps.withoutNullValues(baseTableInfoTvrDeltaMap).entrySet()) {
+                builder.addBaseTableInfoTvrVersionRangeMap(BaseTableInfoTvrVersionRangePB.newBuilder()
+                        .setBaseTable(entry.getKey().toProto())
+                        .setRange(entry.getValue().toProto()));
+            }
+            for (Map.Entry<BaseTableInfo, TvrVersionRange> entry :
+                    ProtoMaps.withoutNullValues(tempBaseTableInfoTvrDeltaMap).entrySet()) {
+                builder.addTempBaseTableInfoTvrVersionRangeMap(BaseTableInfoTvrVersionRangePB.newBuilder()
+                        .setBaseTable(entry.getKey().toProto())
+                        .setRange(entry.getValue().toProto()));
+            }
+            if (tempTvrOwnerStartTaskRunId != null) {
+                builder.setTempTvrOwnerStartTaskRunId(tempTvrOwnerStartTaskRunId);
+            }
+            if (timeUnit != null) {
+                builder.setTimeUnit(timeUnit);
+            }
+            return builder.build();
+        }
+
+        private static void restoreVersionRanges(List<BaseTableInfoTvrVersionRangePB> entries,
+                                                 Map<BaseTableInfo, TvrVersionRange> target) {
+            for (BaseTableInfoTvrVersionRangePB entry : entries) {
+                if (!entry.hasBaseTable() || !entry.hasRange()) {
+                    LOG.warn("Skipping MV version range without a base table or range");
+                    continue;
+                }
+                target.put(BaseTableInfo.fromProto(entry.getBaseTable()), TvrVersionRange.fromProto(entry.getRange()));
+            }
+        }
     }
 
     public static class MvRefreshScheme {
@@ -639,6 +804,45 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
                     ", lastRefreshTime=" + lastRefreshTime +
                     ", lastFreshnessConfirmedAt=" + lastFreshnessConfirmedAt +
                     '}';
+        }
+
+        public static MvRefreshScheme fromProto(MvRefreshSchemePB pb) {
+            // The same constructor GSON uses.
+            MvRefreshScheme scheme = new MvRefreshScheme();
+            if (pb.hasMoment()) {
+                scheme.moment = ProtoEnums.fromProto(pb.getMoment(), pb.getMomentValue(),
+                        RefreshMoment.class, scheme.moment);
+            }
+            if (pb.hasType()) {
+                scheme.type = ProtoEnums.fromProto(pb.getType(), pb.getTypeValue(),
+                        MaterializedViewRefreshType.class, scheme.type);
+            }
+            if (pb.hasAsyncRefreshContext()) {
+                scheme.asyncRefreshContext = AsyncRefreshContext.fromProto(pb.getAsyncRefreshContext());
+            }
+            if (pb.hasLastRefreshTime()) {
+                scheme.lastRefreshTime = pb.getLastRefreshTime();
+            }
+            if (pb.hasLastFreshnessConfirmedAt()) {
+                scheme.lastFreshnessConfirmedAt = pb.getLastFreshnessConfirmedAt();
+            }
+            return scheme;
+        }
+
+        public MvRefreshSchemePB toProto() {
+            MvRefreshSchemePB.Builder builder = MvRefreshSchemePB.newBuilder()
+                    .setLastRefreshTime(lastRefreshTime)
+                    .setLastFreshnessConfirmedAt(lastFreshnessConfirmedAt);
+            if (moment != null) {
+                builder.setMoment(ProtoEnums.toProto(moment, MvRefreshSchemePB.Moment.class));
+            }
+            if (type != null) {
+                builder.setType(ProtoEnums.toProto(type, MvRefreshSchemePB.RefreshType.class));
+            }
+            if (asyncRefreshContext != null) {
+                builder.setAsyncRefreshContext(asyncRefreshContext.toProto());
+            }
+            return builder.build();
         }
     }
 
@@ -2611,7 +2815,7 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         // use originalViewDefineSql first which it's user's original defined ddl which it is because original
         // defined ddl may contain some comments or formatting that we want to preserve.
         String define = this.getOriginalViewDefineSql();
-        if (StringUtils.isEmpty(define)) {
+        if (StringUtils.isEmpty(define) || originalDefinitionHasTabletClause()) {
             define = this.getViewDefineSql();
         }
         if (StringUtils.isEmpty(define) || !simple) {
@@ -2907,51 +3111,16 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
     @Override
     public void gsonPostProcess() throws IOException {
         super.gsonPostProcess();
+        restoreRewriteStalenessFromProperties();
+        rebuildPartitionExprs();
+    }
+
+    private void restoreRewriteStalenessFromProperties() {
         // The property is authoritative: images checkpointed before ALTER replay applied it carry a stale field.
         if (tableProperty != null) {
             String staleness = tableProperty.getProperties().get(PropertyAnalyzer.PROPERTIES_MV_REWRITE_STALENESS_SECOND);
             if (staleness != null) {
                 maxMVRewriteStaleness = Integer.parseInt(staleness);
-            }
-        }
-        List<Column> partitionCols = getPartitionColumns();
-        if (CollectionUtils.isEmpty(partitionCols)) {
-            return;
-        }
-
-        // for single ref base table, recover from serializedPartitionRefTableExprs
-        partitionExprMaps = Maps.newLinkedHashMap();
-        // for multi ref base tables, recover from serializedPartitionExprMaps
-        if (serializedPartitionExprMaps != null) {
-            for (Map.Entry<ExpressionSerializedObject, ExpressionSerializedObject> entry :
-                    serializedPartitionExprMaps.entrySet()) {
-                if (entry.getKey() != null && entry.getValue() != null) {
-                    Expr partitionExpr = parsePartitionExpr(entry.getKey().getExpressionSql());
-                    if (partitionExpr == null) {
-                        LOG.warn("parse partition expr failed, sql: {}", entry.getKey().getExpressionSql());
-                        continue;
-                    }
-                    SlotRef partitionSlotRef = getMvPartitionSlotRef(partitionExpr);
-                    partitionExprMaps.put(partitionExpr, partitionSlotRef);
-                }
-            }
-        }
-
-        if (serializedPartitionRefTableExprs != null) {
-            partitionRefTableExprs = new ArrayList<>();
-            for (ExpressionSerializedObject expressionSql : serializedPartitionRefTableExprs) {
-                Expr partitionExpr = parsePartitionExpr(expressionSql.getExpressionSql());
-                if (partitionExpr == null) {
-                    LOG.warn("parse partition expr failed, sql: {}", expressionSql.getExpressionSql());
-                    continue;
-                }
-                partitionRefTableExprs.add(partitionExpr);
-
-                // for compatibility, partitionExprMaps should be updated only once
-                if (partitionExprMaps.isEmpty()) {
-                    SlotRef partitionSlotRef = getMvPartitionSlotRef(partitionExpr);
-                    partitionExprMaps.put(partitionExpr, partitionSlotRef);
-                }
             }
         }
     }
@@ -3304,9 +3473,28 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
      * @return : rebuild status, ok if success other error status.
      */
     @Override
-    public Status doAfterRestore(MvRestoreContext mvRestoreContext) throws DdlException {
-        super.doAfterRestore(mvRestoreContext);
+    public Status doAfterRestore(MvRestoreContext mvRestoreContext, Set<MvId> rebuiltMvs) throws DdlException {
+        // The rebuild rewrites the base table infos and version map in place, so it must run once per restore.
+        // Record the mv only when the rebuild does not throw, so a failed rebuild is retried (and the restore job
+        // sets the mv inactive) when the job walks the mv itself.
+        MvId mvId = new MvId(dbId, id);
+        if (rebuiltMvs.contains(mvId)) {
+            return Status.OK;
+        }
+        Status status = rebuildAfterRestore(mvRestoreContext, rebuiltMvs);
+        rebuiltMvs.add(mvId);
+        return status;
+    }
 
+    private Status rebuildAfterRestore(MvRestoreContext mvRestoreContext, Set<MvId> rebuiltMvs) throws DdlException {
+        // Rebuild this mv before the mvs built on it: activating an mv reloads it, which sets it inactive again
+        // when its base mv is still inactive.
+        Status status = rebuildSelfAfterRestore(mvRestoreContext);
+        super.doAfterRestore(mvRestoreContext, rebuiltMvs);
+        return status;
+    }
+
+    private Status rebuildSelfAfterRestore(MvRestoreContext mvRestoreContext) throws DdlException {
         if (baseTableInfos == null) {
             setInactiveAndReason(MaterializedViewExceptions.inactiveReasonForBaseInfoMissed());
             return new Status(Status.ErrCode.NOT_FOUND,
@@ -3507,6 +3695,30 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         this.defineQueryParseNode = null;
     }
 
+    // CREATE rejects the TABLET and REPLICA clauses now. A materialized view created before that reads the whole table:
+    // only its original definition has the clause, the rendered one (viewDefineSql) does not and is used instead.
+    private boolean originalDefinitionHasTabletClause() {
+        if (originalViewDefineSql == null) {
+            return false;
+        }
+        StarRocksLexer lexer = new StarRocksLexer(new CaseInsensitiveStream(CharStreams.fromString(originalViewDefineSql)));
+        lexer.removeErrorListeners();
+        int previous = Token.EOF;
+        for (Token token : lexer.getAllTokens()) {
+            if (token.getChannel() != Token.DEFAULT_CHANNEL) {
+                continue;
+            }
+            // tabletList and replicaList in the grammar: the keyword, then the ids with or without parentheses.
+            boolean isKeyword = previous == StarRocksLexer.TABLET || previous == StarRocksLexer.TABLETS ||
+                    previous == StarRocksLexer.REPLICA;
+            if (isKeyword && (token.getType() == StarRocksLexer.INTEGER_VALUE || "(".equals(token.getText()))) {
+                return true;
+            }
+            previous = token.getType();
+        }
+        return false;
+    }
+
     public synchronized ParseNode initDefineQueryParseNode() {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
         if (db == null) {
@@ -3515,7 +3727,7 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         ParseNode defineQueryParseNode = null;
         ConnectContext connectContext = ConnectContext.buildInner();
         connectContext.setOnlyReadIcebergCache(true);
-        if (!Strings.isNullOrEmpty(originalViewDefineSql)) {
+        if (!Strings.isNullOrEmpty(originalViewDefineSql) && !originalDefinitionHasTabletClause()) {
             try {
                 String currentDBName = Strings.isNullOrEmpty(originalDBName) ? db.getOriginName() : originalDBName;
                 connectContext.setDatabase(currentDBName);
@@ -3630,4 +3842,201 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         }
         return !tableProperty.getMvQueryRewriteSwitch().isEnable();
     }
+
+    protected void fillFromMaterializedViewCoreProto(MaterializedViewCorePB pb) {
+        dbId = pb.getDbId();
+        if (pb.hasRefreshScheme()) {
+            refreshScheme = MvRefreshScheme.fromProto(pb.getRefreshScheme());
+        }
+        if (pb.hasBaseTableIds()) {
+            baseTableIds = Sets.newLinkedHashSet(pb.getBaseTableIds().getValuesList());
+        }
+        if (pb.hasBaseTableInfos()) {
+            baseTableInfos = Lists.newArrayList();
+            for (BaseTableInfoPB baseTableInfo : pb.getBaseTableInfos().getValuesList()) {
+                baseTableInfos.add(BaseTableInfo.fromProto(baseTableInfo));
+            }
+        }
+        if (pb.hasActive()) {
+            active = pb.getActive();
+        }
+        if (pb.hasInactiveReason()) {
+            inactiveReason = pb.getInactiveReason();
+        }
+        if (pb.hasViewDefineSql()) {
+            viewDefineSql = pb.getViewDefineSql();
+        }
+        if (pb.hasSimpleDefineSql()) {
+            simpleDefineSql = pb.getSimpleDefineSql();
+        }
+        if (pb.hasOriginalViewDefineSql()) {
+            originalViewDefineSql = pb.getOriginalViewDefineSql();
+        }
+        if (pb.hasIvmDefineSql()) {
+            ivmDefineSql = pb.getIvmDefineSql();
+        }
+        // The serialized forms are kept as GSON keeps them; rebuildTransientState re-parses them.
+        serializedPartitionRefTableExprs = new ArrayList<>();
+        for (String expressionSql : pb.getPartitionRefTableExprsList()) {
+            serializedPartitionRefTableExprs.add(new ExpressionSerializedObject(expressionSql));
+        }
+        if (pb.hasMaxMvRewriteStaleness()) {
+            maxMVRewriteStaleness = pb.getMaxMvRewriteStaleness();
+        }
+        serializedPartitionExprMaps = Maps.newLinkedHashMap();
+        for (PartitionExprMappingPB mapping : pb.getPartitionExprMapsList()) {
+            if (mapping.getExprSql().isEmpty() || mapping.getSlotSql().isEmpty()) {
+                LOG.warn("Skipping incomplete partition expression mapping for materialized view {}", getId());
+                continue;
+            }
+            serializedPartitionExprMaps.put(new ExpressionSerializedObject(mapping.getExprSql()),
+                    new ExpressionSerializedObject(mapping.getSlotSql()));
+        }
+        queryOutputIndices = Lists.newArrayList(pb.getQueryOutputIndicesList());
+        if (pb.hasWarehouseId()) {
+            warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasCurrentRefreshMode()) {
+            currentRefreshMode = ProtoEnums.fromProto(pb.getCurrentRefreshMode(), pb.getCurrentRefreshModeValue(),
+                    RefreshMode.class, currentRefreshMode);
+        }
+        if (pb.hasEncodeRowIdVersion()) {
+            encodeRowIdVersion = pb.getEncodeRowIdVersion();
+        }
+    }
+
+    /** The fields declared by this class, shared with LakeMaterializedView. */
+    protected MaterializedViewCorePB toMaterializedViewCoreProto() {
+        MaterializedViewCorePB.Builder builder = MaterializedViewCorePB.newBuilder()
+                .setDbId(dbId)
+                .setActive(active)
+                .setMaxMvRewriteStaleness(maxMVRewriteStaleness)
+                .setWarehouseId(warehouseId)
+                .setEncodeRowIdVersion(encodeRowIdVersion);
+        if (refreshScheme != null) {
+            builder.setRefreshScheme(refreshScheme.toProto());
+        }
+        if (baseTableIds != null) {
+            builder.setBaseTableIds(ProtoLists.int64List(baseTableIds));
+        }
+        if (baseTableInfos != null) {
+            BaseTableInfoListPB.Builder infos = BaseTableInfoListPB.newBuilder();
+            for (BaseTableInfo baseTableInfo : baseTableInfos) {
+                if (baseTableInfo != null) {
+                    infos.addValues(baseTableInfo.toProto());
+                }
+            }
+            builder.setBaseTableInfos(infos);
+        }
+        if (inactiveReason != null) {
+            builder.setInactiveReason(inactiveReason);
+        }
+        if (viewDefineSql != null) {
+            builder.setViewDefineSql(viewDefineSql);
+        }
+        if (simpleDefineSql != null) {
+            builder.setSimpleDefineSql(simpleDefineSql);
+        }
+        if (originalViewDefineSql != null) {
+            builder.setOriginalViewDefineSql(originalViewDefineSql);
+        }
+        if (ivmDefineSql != null) {
+            builder.setIvmDefineSql(ivmDefineSql);
+        }
+        // Same conversion as gsonPreProcess.
+        if (partitionRefTableExprs != null) {
+            for (Expr partitionExpr : partitionRefTableExprs) {
+                if (partitionExpr != null) {
+                    builder.addPartitionRefTableExprs(ExprToSql.toSql(partitionExpr));
+                }
+            }
+        }
+        if (partitionExprMaps != null) {
+            for (Map.Entry<Expr, SlotRef> entry : partitionExprMaps.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    builder.addPartitionExprMaps(PartitionExprMappingPB.newBuilder()
+                            .setExprSql(ExprToSql.toSql(entry.getKey()))
+                            .setSlotSql(ExprToSql.toSql(entry.getValue())));
+                }
+            }
+        }
+        if (queryOutputIndices != null) {
+            builder.addAllQueryOutputIndices(ProtoLists.nonNullValues(queryOutputIndices));
+        }
+        if (currentRefreshMode != null) {
+            builder.setCurrentRefreshMode(ProtoEnums.toProto(currentRefreshMode, MaterializedViewCorePB.RefreshMode.class));
+        }
+        return builder.build();
+    }
+
+    void fillFromVariantProto(MaterializedViewPB pb) throws IOException {
+        fillFromOlapCoreProto(pb.getOlap());
+        fillFromMaterializedViewCoreProto(pb.getMaterializedView());
+    }
+
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        builder.setMaterializedView(MaterializedViewPB.newBuilder()
+                .setOlap(toOlapCoreProto())
+                .setMaterializedView(toMaterializedViewCoreProto()));
+    }
+
+    @Override
+    protected void rebuildTransientState() {
+        super.rebuildTransientState();
+        try {
+            restoreRewriteStalenessFromProperties();
+        } catch (NumberFormatException e) {
+            LOG.warn("Invalid rewrite staleness in image properties of materialized view {}, keeping {}",
+                    id, maxMVRewriteStaleness);
+        }
+        rebuildPartitionExprs();
+    }
+
+    /**
+     * Re-parses the partition expressions from their persisted SQL form. Shared by the GSON hook and the image v3
+     * load.
+     */
+    private void rebuildPartitionExprs() {
+        List<Column> partitionCols = getPartitionColumns();
+        if (CollectionUtils.isEmpty(partitionCols)) {
+            return;
+        }
+
+        // for single ref base table, recover from serializedPartitionRefTableExprs
+        partitionExprMaps = Maps.newLinkedHashMap();
+        // for multi ref base tables, recover from serializedPartitionExprMaps
+        if (serializedPartitionExprMaps != null) {
+            for (Map.Entry<ExpressionSerializedObject, ExpressionSerializedObject> entry :
+                    serializedPartitionExprMaps.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    Expr partitionExpr = parsePartitionExpr(entry.getKey().getExpressionSql());
+                    if (partitionExpr == null) {
+                        LOG.warn("parse partition expr failed, sql: {}", entry.getKey().getExpressionSql());
+                        continue;
+                    }
+                    SlotRef partitionSlotRef = getMvPartitionSlotRef(partitionExpr);
+                    partitionExprMaps.put(partitionExpr, partitionSlotRef);
+                }
+            }
+        }
+
+        if (serializedPartitionRefTableExprs != null) {
+            partitionRefTableExprs = new ArrayList<>();
+            for (ExpressionSerializedObject expressionSql : serializedPartitionRefTableExprs) {
+                Expr partitionExpr = parsePartitionExpr(expressionSql.getExpressionSql());
+                if (partitionExpr == null) {
+                    LOG.warn("parse partition expr failed, sql: {}", expressionSql.getExpressionSql());
+                    continue;
+                }
+                partitionRefTableExprs.add(partitionExpr);
+                // Older payloads can carry only the reference expressions, as in the V2 compatibility path.
+                if (partitionExprMaps.isEmpty()) {
+                    partitionExprMaps.put(partitionExpr, getMvPartitionSlotRef(partitionExpr));
+                }
+            }
+        }
+    }
+
+
 }

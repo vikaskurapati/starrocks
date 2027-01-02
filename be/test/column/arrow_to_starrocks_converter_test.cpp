@@ -377,6 +377,30 @@ TEST_F(ArrowConverterTest, BuildArrowColumnConvertPlanMissingComplexStructChildr
     }
 }
 
+// An Arrow NullArray appended to a column that already has rows marks only the appended rows NULL.
+TEST_F(ArrowConverterTest, NullArrayAppendsAfterExistingRows) {
+    TypeDescriptor type(TYPE_BIGINT);
+    arrow::NullType null_type;
+    TypeDescriptor raw_type;
+    ConvertFuncTree plan;
+    bool need_cast = false;
+    ASSERT_STATUS_OK(build_arrow_column_convert_plan(&null_type, &type, true, &raw_type, &plan, need_cast, true));
+    auto column = ColumnHelper::create_column(type, true);
+    const size_t existing = 1000;
+    column->append_datum(Datum(int64_t(7)));
+    column->append_nulls(existing - 1);
+    const size_t appended = 10;
+    auto array = std::make_shared<arrow::NullArray>(appended);
+    Filter filter(existing + appended, 1);
+    ASSERT_STATUS_OK(
+            convert_arrow_array_to_column(&plan, appended, array.get(), column.get(), 0, existing, &filter, nullptr));
+    ASSERT_EQ(existing + appended, column->size());
+    ASSERT_FALSE(column->is_null(0));
+    for (size_t i = 1; i < column->size(); ++i) {
+        ASSERT_TRUE(column->is_null(i)) << i;
+    }
+}
+
 TEST_F(ArrowConverterTest, BuildArrowColumnConvertPlanRejectsInvalidNestedType) {
     auto arrow_type = arrow::int32();
     TypeDescriptor raw_type_desc;
@@ -2762,6 +2786,57 @@ PARALLEL_TEST(ArrowConverterTest, test_string_view_strict_overflow_with_ctx) {
     // Strings that exceed CHAR(10) — filtered out
     ASSERT_EQ(filter[1], 0);
     ASSERT_EQ(filter[3], 0);
+}
+
+PARALLEL_TEST(ArrowConverterTest, test_string_max_length_override) {
+    // When string_max_length is set, CHAR and VARCHAR use it instead of current_type_length
+    // or binary_max_length<LT>, while VARBINARY still enforces current_type_length.
+    std::vector<std::string> values = {
+            std::string(300, 'a'), // exceeds CHAR(10) and MAX_CHAR_LENGTH (255)
+    };
+    auto sv_array = create_string_view_array(values);
+
+    ArrowConvertContext ctx;
+    ctx.set_current_column("char_col", TypeDescriptor::create_char_type(10));
+    ctx.string_max_length = std::numeric_limits<int32_t>::max();
+
+    auto sv_conv = get_arrow_converter(ArrowTypeId::STRING_VIEW, TYPE_CHAR, false, true);
+    ASSERT_TRUE(sv_conv != nullptr);
+    auto char_col = BinaryColumn::create();
+    Filter filter(1, 1);
+    ASSERT_STATUS_OK(sv_conv(sv_array.get(), 0, 1, char_col.get(), 0, nullptr, &filter, &ctx, nullptr));
+    ASSERT_EQ(filter[0], 1);
+    ASSERT_EQ(char_col->get_slice(0).to_string(), values[0]);
+
+    // VARBINARY must ignore string_max_length and keep current_type_length when explicitly set,
+    // while using binary_default_max_length when current_type_length is unbounded (0).
+    ctx.binary_default_max_length = std::numeric_limits<int32_t>::max();
+    TypeDescriptor bin_type = TYPE_VARBINARY_DESC;
+    bin_type.len = 2;
+    ctx.set_current_column("bin_col", bin_type);
+    auto bin_array = arrow::ArrayFromJSON(arrow::binary(), R"(["abcd","ab"])");
+    auto bin_conv = get_arrow_converter(ArrowTypeId::BINARY, TYPE_VARBINARY, false, true);
+    ASSERT_TRUE(bin_conv != nullptr);
+    auto bin_col = BinaryColumn::create();
+    Filter bin_filter(2, 1);
+    ASSERT_STATUS_OK(bin_conv(bin_array.get(), 0, 2, bin_col.get(), 0, nullptr, &bin_filter, &ctx, nullptr));
+    ASSERT_EQ(bin_filter[0], 0);
+    ASSERT_EQ(bin_filter[1], 1);
+    ASSERT_EQ(bin_col->get_slice(1).to_string(), "ab");
+
+    // Unbounded VARBINARY (len = -1 -> current_type_length = 0) falls back to binary_default_max_length.
+    ctx.set_current_column("unbounded_bin_col", TypeDescriptor(TYPE_VARBINARY));
+    const std::string large_bytes(static_cast<size_t>(TypeDescriptor::MAX_VARCHAR_LENGTH) + 1, 'z');
+    arrow::BinaryBuilder large_bin_builder;
+    ASSERT_TRUE(large_bin_builder.Append(large_bytes).ok());
+    std::shared_ptr<arrow::Array> large_bin_array;
+    ASSERT_TRUE(large_bin_builder.Finish(&large_bin_array).ok());
+    auto large_bin_col = BinaryColumn::create();
+    Filter large_bin_filter(1, 1);
+    ASSERT_STATUS_OK(
+            bin_conv(large_bin_array.get(), 0, 1, large_bin_col.get(), 0, nullptr, &large_bin_filter, &ctx, nullptr));
+    ASSERT_EQ(large_bin_filter[0], 1);
+    ASSERT_EQ(large_bin_col->get_slice(0).to_string(), large_bytes);
 }
 
 // Coverage for the Parquet rejected-record anchor lambda (the consumer of

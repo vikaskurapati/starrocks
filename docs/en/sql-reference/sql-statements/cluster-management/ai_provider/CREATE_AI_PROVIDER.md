@@ -12,6 +12,8 @@ holds providers of different **types** and keeps one default **per type**:
 - `embedding` — supplies an endpoint for [ai_embed](../../../sql-functions/ai-functions/ai_embed.md). The semantic-context module uses an OpenAI-compatible `/v1/embeddings` endpoint for `CONTEXT UPSERT` and `query_text` searches.
 - `chat` — supplies a chat completion endpoint for [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) and other chat functions.
 
+In v4.2.0, [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) and [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) require the `openai` protocol. Other registered protocols are rejected when these functions are planned.
+
 The provider object — including the `api_key` property — is persisted on the FE metadata journal and
 image, so cluster restarts and upgrades retain the credential. There is no `fe.conf` knob for these
 settings.
@@ -27,7 +29,7 @@ Set a default with `SET <provider_name> AS DEFAULT AI PROVIDER`. If the correspo
 
 ## Privileges
 
-Creating or managing providers requires SYSTEM `OPERATE`. Calling a provider through an AI function requires both the [AI function privilege](../../../sql-functions/ai-functions/ai_functions.mdx#ai-function-privileges) and `USAGE` on that AI PROVIDER. Creating a provider does not automatically grant usage to ordinary users.
+Creating a provider requires `CREATE AI PROVIDER` on `SYSTEM`. Altering or dropping a provider requires `ALTER` or `DROP` on that AI PROVIDER, respectively, and setting a default provider requires `OPERATE` on `SYSTEM`. Calling a provider through an AI function requires both the [AI function privilege](../../../sql-functions/ai-functions/ai_functions.mdx#ai-function-privileges) and `USAGE` on that AI PROVIDER. Creating a provider does not automatically grant usage to ordinary users.
 
 ## Syntax
 
@@ -49,7 +51,7 @@ PROPERTIES (
 
 | Parameter       | Description                                                                                          |
 | --------------- | ---------------------------------------------------------------------------------------------------- |
-| `provider_name` | Name of the provider. Used by `SET ... AS DEFAULT AI PROVIDER` and shown in `SHOW AI PROVIDERS`.     |
+| `provider_name` | Name of the provider. Used by `SET ... AS DEFAULT AI PROVIDER` and shown in `SHOW AI PROVIDERS`. For the naming conventions, see [System limits](../../../System_limit.md). |
 | `TYPE`          | `embedding` or `chat`. Determines which properties are allowed and which per-type default this provider can become. |
 | `COMMENT`       | Optional comment string.                                                                             |
 | `PROPERTIES`    | `"key" = "value"` configuration. Allowed keys depend on `TYPE` (see below). Any other key is rejected. |
@@ -60,7 +62,7 @@ PROPERTIES (
 | --------------- | -------------- | -------- | ---------------------------------------------------------------------------------------------------- |
 | `endpoint`      | all            | Yes      | HTTP(S) endpoint URL. Must start with `http://` or `https://`.                                       |
 | `model`         | all            | Yes      | Model name passed in the request `model` field (e.g. `text-embedding-3-small`). |
-| `protocol`      | all            | No       | SQL AI functions support the OpenAI-compatible protocol (`openai`) and the native Alibaba Cloud Model Studio protocol (`dashscope`). The default for `chat` and `embedding` is `openai`. |
+| `protocol`      | all            | No       | SQL AI functions support the OpenAI-compatible protocol (`openai`) and the native Alibaba Cloud Model Studio protocol (`dashscope`). The default for `chat` and `embedding` is `openai`. `dashscope` is supported from v4.2.1 onwards. |
 | `dimensions`    | embedding      | No       | Embedding vector dimension (positive int). Must match the provider output and the vector index dim. |
 | `timeout_ms`    | all            | No       | Per-request HTTP timeout in milliseconds (positive integer). |
 | `api_key`       | all            | No       | Bearer token for the `Authorization` header. Omit for local providers that don't require auth.       |
@@ -78,7 +80,7 @@ For `dashscope`, set `endpoint` to the full native URL for the operation. Its pa
 | `embedding` | Text embedding | `/api/v1/services/embeddings/text-embedding/text-embedding` |
 | `embedding` | Multimodal embedding | `/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding` |
 
-See the [supported inputs by endpoint](../../../sql-functions/ai-functions/ai_functions.mdx#file-input) and the [Model Studio multimodal embedding API](https://www.alibabacloud.com/help/en/model-studio/multimodal-embedding-api-reference).
+See the [supported inputs by endpoint](../../../sql-functions/ai-functions/ai_functions.mdx#file-input-support) and the [Model Studio multimodal embedding API](https://www.alibabacloud.com/help/en/model-studio/multimodal-embedding-api-reference).
 
 ## Examples
 

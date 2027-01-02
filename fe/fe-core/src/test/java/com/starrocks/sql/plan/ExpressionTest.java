@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.planner.TupleId;
+import com.starrocks.sql.Explain;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -64,9 +65,35 @@ public class ExpressionTest extends PlanTestBase {
                 + "  |  <slot 8> : 7: add + 3: v3\n"));
     }
 
+    // Every nested binary arithmetic operand is parenthesized, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainKeepsArithmeticGrouping() throws Exception {
+        String sql = "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "<slot 4> : (1: v1 + 1) * 2");
+        assertContains(plan, "<slot 5> : (1: v1 * 2) + 1");
+        assertContains(plan, "<slot 6> : 1: v1 - (2: v2 - 3: v3)");
+        assertContains(plan, "<slot 7> : (1: v1 - 2: v2) - 3: v3");
+        assertContains(plan, "<slot 8> : 1: v1 + (2: v2 + 3: v3)");
+    }
+
     // Different select-list items that translate to equal scalar operators share one output column
     // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
     // so they do not test it.
+    @Test
+    public void testIntegerToBooleanCastIsKept() throws Exception {
+        // x -> boolean maps every non-zero value to 1, so the boolean cast must not be removed (RB-1115, RB-1524)
+        String plan = getFragmentPlan("select v1 from t0 where cast(v2 as boolean) = 1");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS TINYINT) = 1");
+
+        plan = getFragmentPlan("select cast(cast(v2 as boolean) as int) from t0");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS INT)");
+
+        plan = getFragmentPlan("select cast(cast(2 as boolean) as int), cast(cast(-128 as boolean) as int)");
+        assertContains(plan, "CAST(CAST(2 AS BOOLEAN) AS INT)");
+        assertContains(plan, "CAST(CAST(-128 AS BOOLEAN) AS INT)");
+    }
+
     @Test
     public void testEqualSelectExpressionsShareOneColumn() throws Exception {
         // project(): one pattern is a CHAR(4) constant, the other a VARCHAR one; they are equal through matchesType()
@@ -192,9 +219,9 @@ public class ExpressionTest extends PlanTestBase {
                         + "and 2";
         String planFragment = getFragmentPlan(sql);
         Assertions.assertTrue(planFragment.contains("  1:Project\n"
-                + "  |  <slot 4> : CAST(1: v1 * 1: v1 AS DOUBLE) / 6: cast % 6: cast + 6: cast - CAST(1: v1 DIV 1: v1"
-                + " AS DOUBLE)\n"
-                + "  |  <slot 5> : 2: v2 & ~ 1: v1 | 3: v3 ^ 1\n"
+                + "  |  <slot 4> : (((CAST(1: v1 * 1: v1 AS DOUBLE) / 6: cast) % 6: cast) + 6: cast)"
+                + " - CAST(1: v1 DIV 1: v1 AS DOUBLE)\n"
+                + "  |  <slot 5> : (2: v2 & ~ 1: v1) | (3: v3 ^ 1)\n"
                 + "  |  common expressions:\n"
                 + "  |  <slot 6> : CAST(1: v1 AS DOUBLE)\n"));
         Assertions.assertTrue(planFragment.contains("PREDICATES: 1: v1 >= 1, 1: v1 <= 10, 2: v2 > 1, 2: v2 < 10, 3: "
@@ -764,7 +791,7 @@ public class ExpressionTest extends PlanTestBase {
         plan = getFragmentPlan(sql);
         Assertions.assertTrue(plan.contains("common expressions"));
         Assertions.assertTrue(plan.contains(
-                "array_map(<slot 4> -> CAST(<slot 4> AS BIGINT) + 7: multiply + 7: multiply"));
+                "array_map(<slot 4> -> (CAST(<slot 4> AS BIGINT) + 7: multiply) + 7: multiply"));
 
         // with lambda arguments
         sql = "select array_map(x -> x*2 + x*2, [1,3])";
@@ -1153,6 +1180,37 @@ public class ExpressionTest extends PlanTestBase {
         assertContains(planFragment, "PREDICATES: months_add(8: id_datetime, 1) < '2024-02-29 00:00:00'");
     }
 
+    // v1 / 0 is NULL for every row: the divisor must not move across the comparison, which would give
+    // v1 = 0 * 0 or v1 > 1 * 0
+    @Test
+    public void testArithmeticCommutativeDivideByZero() throws Exception {
+        String planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 = 0");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 = 0");
+
+        planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 > 1");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 > 0");
+
+        planFragment = getFragmentPlan("select v1 from t0 where v1 / -0.0 = 0");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 = ");
+    }
+
+    // The shifted constant does not fit the type of the subtraction or the addition: the BE would wrap it around
+    @Test
+    public void testArithmeticCommutativeOverflow() throws Exception {
+        String[][] cases = {
+                {"v1 - 1 < 9223372036854775807", "1: v1 - 1 < 9223372036854775807"},
+                {"v1 + 1 > -9223372036854775808", "1: v1 + 1 > -9223372036854775808"},
+                {"1 + v1 > -9223372036854775808", "1 + 1: v1 > -9223372036854775808"},
+                {"-2 - v1 < 9223372036854775807", "-2 - 1: v1 < 9223372036854775807"},
+                {"v1 - 1 < 9223372036854775806", "1: v1 < 9223372036854775807"},
+        };
+        for (String[] c : cases) {
+            assertContains(getFragmentPlan("select v1 from t0 where " + c[0]), "PREDICATES: " + c[1]);
+        }
+        assertContains(getFragmentPlan("select k1 from (select cast(v1 as tinyint) k1 from t0) t where k1 - 1 < 32767"),
+                "- 1 < 32767");
+    }
+
     @Test
     public void testNotExpr() throws Exception {
         String sql = "select v1 from t0 where not (v1 in (1, 2))";
@@ -1352,6 +1410,20 @@ public class ExpressionTest extends PlanTestBase {
         String sql25 = "select case 1 when true then 'a' when 2 then 'b' else 'other' end as col2;";
         Assertions.assertTrue(StringUtils.containsIgnoreCase(getFragmentPlan(sql25),
                 "'a'"));
+
+        // 2.5.1 a WHEN TRUE arm can't match a FALSE case value, so it must not end the CASE
+        String sql251 = "select case 1 = 2 when true then v1 else v2 end from t0";
+        String plan251 = getFragmentPlan(sql251);
+        Assertions.assertTrue(plan251.contains("OUTPUT EXPRS:2: v2"), plan251);
+
+        String sql252 = "select case 1 = 2 when v3 = 1 then 'x' when true then 'y' else 'z' end from t0";
+        String plan252 = getFragmentPlan(sql252);
+        Assertions.assertTrue(plan252.contains("if(3: v3 = 1 = FALSE, 'x', 'z')"), plan252);
+
+        // 2.5.2 a TRUE case value still ends the CASE at its WHEN TRUE arm
+        String sql253 = "select case 1 = 1 when v3 = 1 then 'x' when true then 'y' else 'z' end from t0";
+        String plan253 = getFragmentPlan(sql253);
+        Assertions.assertTrue(plan253.contains("if(3: v3 = 1, 'x', 'y')"), plan253);
 
         // 2.6 when expr equals case expr in middle
         String sql26 = "select case 'a' when substr(k7,2,1) then 2 " +
@@ -1668,6 +1740,16 @@ public class ExpressionTest extends PlanTestBase {
     }
 
     @Test
+    public void testDayShiftKeptWhenConstantOverflows() throws Exception {
+        assertContains(getFragmentPlan("select 1 from test_all_type where days_sub(id_datetime, 1) <= '9999-12-31 23:59:59'"),
+                "PREDICATES: days_sub(8: id_datetime, 1) <= '9999-12-31 23:59:59'");
+        assertContains(getFragmentPlan("select 1 from test_all_type where days_add(id_datetime, 1) >= '0000-01-01 00:00:00'"),
+                "PREDICATES: days_add(8: id_datetime, 1) >= '0000-01-01 00:00:00'");
+        assertContains(getFragmentPlan("select 1 from test_all_type where days_sub(id_datetime, 1) <= '2026-12-16 00:00:00'"),
+                "PREDICATES: 8: id_datetime <= '2026-12-17 00:00:00'");
+    }
+
+    @Test
     public void testMultiStarItem() throws Exception {
         String sql = "select *,v1,* from t0";
         String plan = getFragmentPlan(sql);
@@ -1770,7 +1852,7 @@ public class ExpressionTest extends PlanTestBase {
     public void testBitNotLargeInt() throws Exception {
         String sql = "select bitnot(cast(power(-2,127) as largeint)+1);";
         String plan = getFragmentPlan(sql);
-        assertContains(plan, "~ CAST(power(-2.0, 127.0) AS LARGEINT) + 1");
+        assertContains(plan, "~ (CAST(power(-2.0, 127.0) AS LARGEINT) + 1)");
     }
 
     @Test
@@ -2259,5 +2341,67 @@ public class ExpressionTest extends PlanTestBase {
             starRocksAssert.dropTable("rc_t");
             starRocksAssert.dropTable("rc_t2");
         }
+    }
+
+    @Test
+    public void testFoldVarbinaryComparison() throws Exception {
+        // Comparisons of two VARBINARY constants folded as if the left side were smaller
+        String plan = getFragmentPlan("select X'01' = X'01', X'01' != X'01', X'01' < X'01', X'02' > X'01', " +
+                "X'01' <=> X'01', X'01' in (X'01'), cast('a' as varbinary) = cast('a' as varbinary)");
+        assertContains(plan, "<slot 2> : TRUE", "<slot 3> : FALSE", "<slot 4> : FALSE", "<slot 5> : TRUE",
+                "<slot 6> : TRUE", "<slot 7> : TRUE", "<slot 8> : TRUE");
+        // folded to TRUE: the same plan as WHERE 1 = 1, not an EMPTYSET
+        plan = getFragmentPlan("select count(*) from t0 where X'01' = X'01'");
+        assertNotContains(plan, "EMPTYSET");
+        Assertions.assertEquals(getFragmentPlan("select count(*) from t0 where 1 = 1"), plan);
+    }
+
+    private static final String VB_EQ_TABLE = "create table vb_eq_t (k int, c1 int, c2 int, c3 int, vb varbinary) " +
+            "duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')";
+
+    private static String scanPredicates(String plan) {
+        return plan.lines().map(String::trim).filter(line -> line.startsWith("PREDICATES:")).findFirst().orElse("");
+    }
+
+    @Test
+    public void testGroupByVarbinaryExpressionReusedInSelect() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            // The X'AB' in SELECT and the one in GROUP BY are separate literals. With four grouping keys the
+            // expression mapping is large enough to be looked up by hash.
+            assertContains(getFragmentPlan("select vb = X'AB', count(*) from vb_eq_t group by vb = X'AB'"),
+                    "AGGREGATE");
+            assertContains(getFragmentPlan(
+                    "select vb = X'AB', count(*) from vb_eq_t group by vb = X'AB', c1, c2, c3"), "AGGREGATE");
+        });
+    }
+
+    @Test
+    public void testVarbinaryEqualityAndInListKeepMatchingRows() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            // Intersecting the equality with the IN list must keep X'AB' instead of turning into a NULL predicate
+            String plan = getFragmentPlan("select * from vb_eq_t where vb = X'AB' and vb in (X'AB', X'CD')");
+            Assertions.assertEquals("PREDICATES: 5: vb = 'AB'", scanPredicates(plan), plan);
+        });
+    }
+
+    @Test
+    public void testDuplicateVarbinaryPredicatesAreMerged() {
+        starRocksAssert.withTable(VB_EQ_TABLE, () -> {
+            String plan = getFragmentPlan("select * from vb_eq_t where vb = X'01' or vb = X'01'");
+            Assertions.assertEquals("PREDICATES: 5: vb = '01'", scanPredicates(plan), plan);
+        });
+    }
+
+    // EXPLAIN LOGICAL groups every nested arithmetic operand, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainLogicalKeepsArithmeticGrouping() throws Exception {
+        ExecPlan execPlan = getExecPlan(
+                "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0");
+        String plan = Explain.toString(execPlan.getPhysicalPlan(), execPlan.getOutputColumns());
+        assertContains(plan, "4:expr := (1:v1 + 1) * 2");
+        assertContains(plan, "5:expr := (1:v1 * 2) + 1");
+        assertContains(plan, "6:expr := 1:v1 - (2:v2 - 3:v3)");
+        assertContains(plan, "7:expr := (1:v1 - 2:v2) - 3:v3");
+        assertContains(plan, "8:expr := 1:v1 + (2:v2 + 3:v3)");
     }
 }

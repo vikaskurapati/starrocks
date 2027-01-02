@@ -71,7 +71,8 @@ public class CommitRateLimiter {
         return (long) (writeDuration * (compactionScore - slowdownThreshold) * slowdownRatio);
     }
 
-    private static double slowdownThreshold() {
+    // The compaction score above which commits are delayed while the ingestion slowdown is on.
+    public static double slowdownThreshold() {
         return Math.max(Config.lake_ingest_slowdown_threshold, Config.lake_compaction_score_selector_min_score);
     }
 
@@ -116,6 +117,23 @@ public class CommitRateLimiter {
     static long compactionScoreUpperBound() {
         long upper = Config.lake_compaction_score_upper_bound;
         return upper <= 0 ? 0 : (long) Math.max(upper, Config.lake_compaction_score_selector_min_score);
+    }
+
+    /**
+     * Returns how many times its write duration a commit into a partition with this compaction score is delayed: 0
+     * below the slowdown threshold, or while the slowdown is off. A load that wants its commit to make the timeout of
+     * its transaction can size its writes by it.
+     */
+    public static double commitDelayFactor(double compactionScore) {
+        if (!slowdownDelaysCommits() || compactionScore <= slowdownThreshold()) {
+            return 0;
+        }
+        return (compactionScore - slowdownThreshold()) * slowdownRatio();
+    }
+
+    // Whether the ingestion slowdown delays any commit now; while it does not, commitDelayFactor is 0 for every score.
+    public static boolean slowdownDelaysCommits() {
+        return Config.lake_enable_ingest_slowdown && slowdownRatio() > 0;
     }
 
     /**

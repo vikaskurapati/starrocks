@@ -1278,8 +1278,27 @@ build_cctz() {
     sync_lib64_links
 }
 
+croaringbitmap_version() {
+    local prefix="$1"
+    local header="${prefix}/include/roaring/roaring_version.h"
+
+    [[ -f "${header}" ]] || return 1
+    local ver
+    ver="$(sed -n -E 's/^#define[[:space:]]+ROARING_VERSION[[:space:]]+"([^"]+)".*/\1/p' "${header}" | head -n 1)"
+    if [[ -n "${ver}" ]]; then
+        echo "${ver}"
+        return 0
+    fi
+
+    return 1
+}
+
 build_croaringbitmap() {
-    if [[ -f "${TP_INSTALL_DIR}/lib/libroaring.a" && -f "${TP_INCLUDE_DIR}/roaring/roaring.h" ]]; then
+    local expected_version="${CROARINGBITMAP_SOURCE#CRoaring-}"
+    local installed_version
+    installed_version="$(croaringbitmap_version "${TP_INSTALL_DIR}" || true)"
+
+    if [[ -f "${TP_INSTALL_DIR}/lib/libroaring.a" && -f "${TP_INCLUDE_DIR}/roaring/roaring.h" && "${installed_version}" == "${expected_version}" ]]; then
         return 0
     fi
 
@@ -1290,10 +1309,8 @@ build_croaringbitmap() {
     mkdir -p cmake_build
     cd cmake_build
 
-    local force_avx=FALSE
-    if [[ "$(uname -m)" != "arm64" ]]; then
-        force_avx=ON
-    fi
+    local croaring_c_flags="$(append_flags "${CFLAGS}" "-Wno-error")"
+    local croaring_cxx_flags="$(append_flags "${CXXFLAGS}" "-D_LIBCPP_HAS_NO_HASH_MEMORY=1 -Wno-error")"
 
     if ! "${CMAKE_CMD}" .. \
         -G "${CMAKE_GENERATOR}" \
@@ -1303,22 +1320,26 @@ build_croaringbitmap() {
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DROARING_BUILD_STATIC=ON \
         -DENABLE_ROARING_TESTS=OFF \
+        -DENABLE_ROARING_BENCHMARKS=OFF \
         -DROARING_DISABLE_NATIVE=ON \
-        -DFORCE_AVX="${force_avx}" \
-        -DROARING_DISABLE_AVX512=ON \
+        -DFORCE_AVX=${FORCE_AVX:-OFF} \
+        -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-ON} \
         -DROARING_USE_CPM=OFF \
-        -DCMAKE_C_FLAGS="$(append_flags "${CFLAGS}" "-Wno-error")" \
-        -DCMAKE_CXX_FLAGS="$(append_flags "${CXXFLAGS}" "-D_LIBCPP_HAS_NO_HASH_MEMORY=1 -Wno-error")" \
+        -DCMAKE_C_FLAGS="${croaring_c_flags}" \
+        -DCMAKE_CXX_FLAGS="${croaring_cxx_flags}" \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5; then
         cd ..
+        rm -rf "${TP_DIR}/build/croaringbitmap" "${TP_INSTALL_DIR}/lib/libroaring.a" "${TP_INCLUDE_DIR}/roaring"
         mkdir -p "${TP_DIR}/build/croaringbitmap"
         local object_files=()
         local include_flags="-I./include -I./src"
         local src_file
         for src_file in src/*.c src/*/*.c; do
             [[ -f "${src_file}" ]] || continue
-            local obj_file="${TP_DIR}/build/croaringbitmap/$(basename "${src_file}" .c).o"
-            "${CC}" ${CFLAGS} ${include_flags} -c "${src_file}" -o "${obj_file}"
+            local obj_name="${src_file#src/}"
+            obj_name="${obj_name//\//_}"
+            local obj_file="${TP_DIR}/build/croaringbitmap/${obj_name%.c}.o"
+            "${CC}" ${croaring_c_flags} ${include_flags} -c "${src_file}" -o "${obj_file}"
             object_files+=("${obj_file}")
         done
         if [[ "${#object_files[@]}" -eq 0 ]]; then
@@ -1328,17 +1349,13 @@ build_croaringbitmap() {
 
         mkdir -p "${TP_INSTALL_DIR}/lib" "${TP_INCLUDE_DIR}/roaring"
         cp -R include/roaring/* "${TP_INCLUDE_DIR}/roaring/"
-        if [[ -f cpp/roaring.hh ]]; then
-            cp cpp/roaring.hh "${TP_INCLUDE_DIR}/roaring/"
-        fi
+        cp cpp/roaring/*.hh "${TP_INCLUDE_DIR}/roaring/"
         "${AR}" rcs "${TP_INSTALL_DIR}/lib/libroaring.a" "${object_files[@]}"
         "${RANLIB}" "${TP_INSTALL_DIR}/lib/libroaring.a" >/dev/null 2>&1 || true
     else
         "${CMAKE_CMD}" --build . -j "${PARALLEL}"
         "${CMAKE_CMD}" --install .
-        if [[ -f ../cpp/roaring.hh ]]; then
-            cp ../cpp/roaring.hh "${TP_INCLUDE_DIR}/roaring/"
-        fi
+        cd ..
     fi
 
     local shim_src="${TP_DIR}/build/croaringbitmap/hash_memory_impl.cc"
@@ -1899,8 +1916,13 @@ build_formula_flatbuffers() {
 }
 
 build_brotli() {
+    local brotli_version="${BROTLI_SOURCE#brotli-}"
     if [[ -f "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
-          -f "${TP_INCLUDE_DIR}/brotli/decode.h" ]]; then
+          ! -L "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
+          -f "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          ! -L "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          -f "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc" ]] &&
+       grep -qx "Version: ${brotli_version}" "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc"; then
         return 0
     fi
 
@@ -1914,30 +1936,25 @@ build_brotli() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBROTLI_DISABLE_TESTS=ON \
+        -DBROTLI_BUNDLED_MODE=OFF
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    rm -rf "${TP_INCLUDE_DIR}/brotli"
+    rm -f "${TP_INSTALL_DIR}/lib64/libbrotli"*.a "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib \
+          "${TP_INSTALL_DIR}/lib/libbrotli"*.a "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     "${BUILD_SYSTEM}" install
-    for lib in brotlienc brotlidec brotlicommon; do
-        if [[ -f "${TP_INSTALL_DIR}/lib/lib${lib}-static.a" ]]; then
-            mv -f "${TP_INSTALL_DIR}/lib/lib${lib}-static.a" "${TP_INSTALL_DIR}/lib/lib${lib}.a"
-        fi
-    done
+    safe_remove_glob "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib
     safe_remove_glob "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     sync_lib64_links
 }
 
 build_formula_brotli() {
-    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
-        build_brotli
-        return 0
-    fi
-
-    ensure_formula brotli
-    local prefix
-    prefix="$(formula_prefix brotli)"
-    link_children_if_missing "${prefix}/include/brotli" "${TP_INCLUDE_DIR}/brotli"
-    link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libbrotli"*.a "${prefix}/lib/libbrotli"*.dylib
-    sync_lib64_links
+    # Always build pinned brotli from source on macOS so CVE-2026-111497 is
+    # remediated regardless of the host's Homebrew brotli version.
+    build_brotli
 }
 
 build_arrow() {
@@ -1996,7 +2013,7 @@ build_arrow() {
     # Adding _Protobuf (capital) would break Flight configure.
 
     local formula
-    for formula in rapidjson zlib lz4 snappy brotli flatbuffers; do
+    for formula in rapidjson zlib lz4 snappy flatbuffers; do
         ensure_formula "${formula}"
     done
 
@@ -2036,12 +2053,8 @@ build_arrow() {
         ensure_formula zstd
         zstd_prefix="$(formula_prefix zstd)"
     fi
-    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
-        build_brotli
-        brotli_prefix="${TP_INSTALL_DIR}"
-    else
-        brotli_prefix="$(formula_prefix brotli)"
-    fi
+    build_brotli
+    brotli_prefix="${TP_INSTALL_DIR}"
     flatbuffers_prefix="$(formula_prefix flatbuffers)"
 
     local arrow_simd_level="DEFAULT"
@@ -2404,12 +2417,16 @@ build_formula_streamvbyte() {
     prefix="$(formula_prefix streamvbyte)"
     link_children_if_missing "${prefix}/include" "${TP_INCLUDE_DIR}"
     link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libstreamvbyte.a" "${prefix}/lib/libstreamvbyte"*.dylib
-    link_if_missing "${prefix}/lib/libstreamvbyte.a" "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a"
     sync_lib64_links
 }
 
 build_streamvbyte() {
-    if [[ -f "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a" && -f "${TP_INCLUDE_DIR}/streamvbyte.h" ]]; then
+    if [[ -f "${TP_INSTALL_DIR}/lib/libstreamvbyte.a" &&
+          ! -L "${TP_INSTALL_DIR}/lib/libstreamvbyte.a" &&
+          -f "${TP_INCLUDE_DIR}/streamvbyte.h" &&
+          ! -L "${TP_INCLUDE_DIR}/streamvbyte.h" ]] &&
+       grep -q "streamvbyte_decode_unpadded" "${TP_INCLUDE_DIR}/streamvbyte.h"; then
+        sync_lib64_links
         return 0
     fi
 
@@ -2419,14 +2436,22 @@ build_streamvbyte() {
     mkdir -p build
     cd build
     "${CMAKE_CMD}" .. \
+        -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DSTREAMVBYTE_ENABLE_TESTS=OFF \
+        -DSTREAMVBYTE_ENABLE_EXAMPLES=OFF \
         -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-    ${BUILD_SYSTEM} -j"${PARALLEL}"
-    ${BUILD_SYSTEM} install
+    "${BUILD_SYSTEM}" -j"${PARALLEL}"
+    rm -f "${TP_INCLUDE_DIR}/streamvbyte.h" \
+          "${TP_INCLUDE_DIR}/streamvbytedelta.h" \
+          "${TP_INCLUDE_DIR}/streamvbyte_zigzag.h"
+    rm -f "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.a "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.dylib \
+          "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.a "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.dylib
+    "${BUILD_SYSTEM}" install
+    safe_remove_glob "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.dylib "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.dylib
     sync_lib64_links
 }
 

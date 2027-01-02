@@ -26,7 +26,7 @@ v3.4.0 以降、StarRocks は Python UDF の作成をサポートしています
 - Python UDFには以下のパッケージが必要です： pyarrow
 - 環境変数を使用して BE インスタンスで Python インタープリタ環境の場所を設定します。変数項目 `python_envs` を追加し、Python インタープリタのインストール場所に設定します。例: `/opt/Python-3.8/`。
 
-オプションで、BE 設定項目 `python_worker_max_per_driver`（デフォルト: `3`）を設定すると、1 つのパイプラインドライバーが使用するローカル Python ワーカープロセスの最大数を変更できます。各ワーカーは Python を個別に実行するため、値を大きくすると、同じドライバーのより多くの UDF 呼び出しを並列に実行できます（たとえば UDF がスキャンで評価される場合）。その代わり、ワーカープロセスが増えます。この設定は BE を再起動せずに変更できます。
+v4.2.1 以降、オプションで BE 設定項目 `python_worker_max_per_driver`（デフォルト: `3`）を設定すると、1 つのパイプラインドライバーが使用するローカル Python ワーカープロセスの最大数を変更できます。各ワーカーは Python を個別に実行するため、値を大きくすると、同じドライバーのより多くの UDF 呼び出しを並列に実行できます（たとえば UDF がスキャンで評価される場合）。その代わり、ワーカープロセスが増えます。この設定は BE を再起動せずに変更できます。
 
 ## Python UDF の開発と使用
 
@@ -56,6 +56,7 @@ RETURNS return_type
 | symbol        | Yes          | UDF が属する Python プロジェクトのクラス名。このパラメータの値は `<package_name>.<class_name>` 形式です。 |
 | input         | No           | 入力の種類。有効な値: `scalar` (デフォルト) および `arrow` (ベクトル化された入力)。     |
 | file          | No           | UDF のコードを含む Python パッケージファイルをダウンロードできる HTTP URL。このパラメータの値は `http://<http_server_ip>:<http_server_port>/<python_package_name>` 形式です。パッケージ名には `.py.zip` サフィックスが必要です。デフォルト値: `inline`、インライン UDF を作成することを示します。 |
+| strict        | No           | `true` に設定すると、いずれかの引数が NULL の行は関数を呼び出さずに NULL を返します。そのため、関数が NULL を受け取ることはありません (SQL 標準の `RETURNS NULL ON NULL INPUT`)。デフォルト: `false`。すべての行で関数を呼び出し、NULL 引数もそのまま渡します。`true` はスカラー UDF でのみ使用できます。 |
 
 ### Python を使用してインラインスカラー入力 UDF を作成する
 

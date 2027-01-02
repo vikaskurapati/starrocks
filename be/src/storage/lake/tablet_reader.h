@@ -31,6 +31,9 @@
 #include "types_fwd.h"
 
 namespace starrocks {
+namespace io {
+class CacheWarmHandle;
+}
 class OlapTuple;
 
 class Chunk;
@@ -61,6 +64,23 @@ SparseRange<> subtract_sparse_ranges(const SparseRange<>& lhs, const SparseRange
 // disagree with what the reader reads.
 Status delete_predicate_column_ids(const TabletMetadataPB& metadata, const TabletSchema& schema,
                                    std::set<ColumnId>* column_ids);
+
+// Whether warm_column_index_pages() and warm_column_row_pages() may start any fill with |lake_io_opts|.
+bool should_warm_lookup_pages(const LakeIOOptions& lake_io_opts);
+// lake_scan_warm_index for a reader that is not a TabletReader scan, such as the row lookups of a global late
+// materialization: starts filling the local cache with the ordinal index roots of |cids| in |segment| and the
+// dictionary pages of those whose data pages are all dictionary-encoded, without waiting for them. Appends the handles
+// of the fills to |handles|: keep them until the reads are done, or a fill nobody waits for may not start.
+void warm_column_index_pages(const std::shared_ptr<Segment>& segment, const TabletSchema& tablet_schema,
+                             const std::vector<ColumnId>& cids, const LakeIOOptions& lake_io_opts,
+                             std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles);
+// For the same readers, once those index fills have been asked for: loads the ordinal indexes of |cids| in |segment|
+// (joining the fills) and starts filling the data pages that hold |rows|, and the dictionary pages of the dict-encoded
+// columns, without waiting for them. Appends the handles of the fills to |handles|.
+void warm_column_row_pages(const std::shared_ptr<Segment>& segment, const TabletSchema& tablet_schema,
+                           const std::vector<ColumnId>& cids, const SparseRange<>& rows,
+                           const LakeIOOptions& lake_io_opts,
+                           std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles);
 
 class TabletReader final : public ChunkIterator {
     using Chunk = starrocks::Chunk;
@@ -154,11 +174,19 @@ private:
     // Adds the reads the tablet preparation made, collected in |prepare_stats|, to the TabletPrepare statistics.
     void record_tablet_prepare_stats(const OlapReaderStatistics& prepare_stats);
     // Both add the reads they make to |prepare_stats|.
+    // With a non-null |prune_tree|, a segment SegmentMetadataFilter excludes by it is not opened: its slot stays
+    // nullptr.
     Status build_prepared_tablet_read_state(const TabletReaderParams& params, PreparedTabletReadState* state,
-                                            OlapReaderStatistics* prepare_stats);
+                                            OlapReaderStatistics* prepare_stats,
+                                            const PredicateTree* prune_tree = nullptr);
     Status build_initial_coarse_split_tasks(const TabletReaderParams& params,
+                                            const RowsetReadOptions& rowset_read_options,
+                                            const LakeIOOptions& lake_io_opts,
                                             const PreparedTabletReadStatePtr& prepared_tablet_read_state,
                                             OlapReaderStatistics* prepare_stats);
+    // Counts in SegmentsMetadataFiltered and SegmentMetadataFilterRows the segments of |state| that were not opened
+    // because SegmentMetadataFilter excludes them by |prune_tree|, for a split plan none of whose splits reports them.
+    void count_metadata_filtered_segments(const PreparedTabletReadState& state, const PredicateTree* prune_tree);
     Status refine_initial_coarse_split_and_append_refined_tasks(const TabletReaderParams& params,
                                                                 RowidRangeOptionPtr* local_rowid_range);
     Status get_segment_iterators(const TabletReaderParams& params, std::vector<ChunkIteratorPtr>* iters);

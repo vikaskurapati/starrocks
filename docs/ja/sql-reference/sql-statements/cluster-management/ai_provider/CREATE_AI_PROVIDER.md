@@ -12,6 +12,8 @@ products: [oss, enterprise, cloud, anywhere]
 - `embedding` — [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) に埋め込みエンドポイントを提供します。セマンティックコンテキストモジュールでは `CONTEXT UPSERT` による書き込みと `query_text` による検索に OpenAI 互換の `/v1/embeddings` エンドポイントを使用します。
 - `chat` — [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) などの関数にチャット生成エンドポイントを提供します。
 
+v4.2.0 では、[ai_complete](../../../sql-functions/ai-functions/ai_complete.md) と [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) は `openai` プロトコルを必要とします。これらの関数に他の登録済みプロトコルを指定すると、クエリの計画時にエラーになります。
+
 プロバイダーオブジェクトは `api_key` プロパティを含めて FE のメタデータジャーナルとイメージに永続化されるため、
 クラスターの再起動やアップグレード後も認証情報は保持されます。これらの設定に対応する `fe.conf` の項目はありません。
 
@@ -26,7 +28,7 @@ SQL の AI 関数で使用する `openai` および `dashscope` Provider は、A
 
 ## 権限
 
-プロバイダーの作成や管理には SYSTEM `OPERATE` が必要です。AI 関数から呼び出す場合は、[AI 関数の権限](../../../sql-functions/ai-functions/ai_functions.mdx#ai-function-privileges)と、その AI PROVIDER の `USAGE` の両方が必要です。作成しても一般ユーザーに使用権限は自動付与されません。
+プロバイダーの作成には `SYSTEM` の `CREATE AI PROVIDER` 権限が必要です。変更・削除にはそれぞれ対象の `AI PROVIDER` に対する `ALTER`・`DROP` 権限が必要であり、デフォルトプロバイダーの設定には `SYSTEM` の `OPERATE` 権限が必要です。AI 関数から呼び出す場合は、[AI 関数の権限](../../../sql-functions/ai-functions/ai_functions.mdx#ai-関数の権限)と、その AI PROVIDER の `USAGE` の両方が必要です。作成しても一般ユーザーに使用権限は自動付与されません。
 
 ## 構文
 
@@ -48,7 +50,7 @@ PROPERTIES (
 
 | パラメータ      | 説明                                                                                                 |
 | --------------- | ---------------------------------------------------------------------------------------------------- |
-| `provider_name` | プロバイダーの名前。`SET ... AS DEFAULT AI PROVIDER` で使用され、`SHOW AI PROVIDERS` に表示されます。 |
+| `provider_name` | プロバイダーの名前。`SET ... AS DEFAULT AI PROVIDER` で使用され、`SHOW AI PROVIDERS` に表示されます。命名規則については、[System limits](../../../System_limit.md) を参照してください。 |
 | `TYPE`          | `embedding` または `chat`。許可されるプロパティと、このプロバイダーがどのタイプのデフォルトになれるかを決定します。 |
 | `COMMENT`       | オプションのコメント文字列。                                                                         |
 | `PROPERTIES`    | `"key" = "value"` 形式の設定。許可されるキーは `TYPE` によって異なります (以下を参照)。それ以外のキーは拒否されます。 |
@@ -59,7 +61,7 @@ PROPERTIES (
 | --------------- | -------------- | -------- | ---------------------------------------------------------------------------------------------------- |
 | `endpoint`      | すべて         | はい     | HTTP(S) エンドポイントの URL。`http://` または `https://` で始まる必要があります。                    |
 | `model`         | すべて         | はい     | リクエストの `model` フィールドに渡されるモデル名 (例: `text-embedding-3-small`)。 |
-| `protocol`      | すべて         | いいえ   | SQL の AI 関数は、OpenAI 互換プロトコル (`openai`) と Alibaba Cloud Model Studio のネイティブプロトコル (`dashscope`) に対応しています。`chat` と `embedding` のデフォルトは `openai` です。 |
+| `protocol`      | すべて         | いいえ   | SQL の AI 関数は、OpenAI 互換プロトコル (`openai`) と Alibaba Cloud Model Studio のネイティブプロトコル (`dashscope`) に対応しています。`chat` と `embedding` のデフォルトは `openai` です。`dashscope` は v4.2.1 以降でサポートされています。 |
 | `dimensions`    | embedding      | いいえ   | 埋め込みベクトルの次元数 (正の整数)。プロバイダーの出力およびベクトルインデックスの次元と一致する必要があります。 |
 | `timeout_ms`    | すべて         | いいえ   | HTTP リクエストごとのタイムアウト（ミリ秒単位の正の整数）。 |
 | `api_key`       | すべて         | いいえ   | `Authorization` ヘッダーに使用する Bearer トークン。認証が不要なローカルプロバイダーの場合は省略します。 |
@@ -77,7 +79,7 @@ Alibaba Cloud Model Studio（Bailian）の `/compatible-mode/v1/...` エンド�
 | `embedding` | テキスト埋め込み | `/api/v1/services/embeddings/text-embedding/text-embedding` |
 | `embedding` | マルチモーダル埋め込み | `/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding` |
 
-各エンドポイントが受け付ける入力は [FILE 入力の対応表](../../../sql-functions/ai-functions/ai_functions.mdx#file-input)を参照してください。モデルが対応する形式は [Model Studio のマルチモーダル埋め込み API](https://www.alibabacloud.com/help/en/model-studio/multimodal-embedding-api-reference) を参照してください。
+各エンドポイントが受け付ける入力は [FILE 入力の対応表](../../../sql-functions/ai-functions/ai_functions.mdx#file-入力の対応範囲)を参照してください。モデルが対応する形式は [Model Studio のマルチモーダル埋め込み API](https://www.alibabacloud.com/help/en/model-studio/multimodal-embedding-api-reference) を参照してください。
 
 ## 例
 

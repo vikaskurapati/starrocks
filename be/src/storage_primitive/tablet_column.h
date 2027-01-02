@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/status.h"
 #include "base/string/c_string.h"
 #include "column/column_access_path.h"
 #include "gen_cpp/olap_file.pb.h"
@@ -66,7 +67,6 @@ public:
 
     TabletColumn();
     TabletColumn(const ColumnPB& column);
-    TabletColumn(const TColumn& column);
     TabletColumn(StorageAggregateType agg, LogicalType type);
     TabletColumn(StorageAggregateType agg, LogicalType type, bool is_nullable);
     TabletColumn(StorageAggregateType agg, LogicalType type, bool is_nullable, int32_t unique_id, size_t length);
@@ -82,7 +82,7 @@ public:
     void swap(TabletColumn* rhs);
 
     void init_from_pb(const ColumnPB& column);
-    void init_from_thrift(const TColumn& column);
+    Status init_from_thrift(const TColumn& column);
     void to_schema_pb(ColumnPB* column) const;
 
     ColumnUID unique_id() const { return _unique_id; }
@@ -94,7 +94,7 @@ public:
     LogicalType type() const { return _type; }
     void set_type(LogicalType type) { _type = type; }
 
-    // In-memory metadata for scalar GEO columns. ColumnPB cannot carry this descriptor yet.
+    // Descriptor for scalar GEO columns, persisted in ColumnPB.geo.
     void set_geo_descriptor(GeoTypeDescriptor descriptor) {
         _get_or_alloc_extra_fields()->geo_descriptor = std::make_shared<const GeoTypeDescriptor>(std::move(descriptor));
     }
@@ -165,6 +165,19 @@ public:
         ExtraFields* ext = _get_or_alloc_extra_fields();
         ext->has_default_value = true;
         ext->default_value = std::move(value);
+    }
+
+    // Whether old rows, those in a segment that does not store this column, read its declared default. If not,
+    // they read NULL.
+    // A nullable key column declared `DEFAULT 'NULL'` keeps reading SQL NULL, as earlier versions read that text.
+    // The value of a key column decides which child of a split tablet owns a row, and which rows an AGGREGATE or
+    // UNIQUE KEY table merges. Data that earlier versions compacted went by NULL, so reading the string "NULL"
+    // for the rest would lose or duplicate rows.
+    // A NOT NULL key column has no NULL to keep and reads the string: earlier versions failed or crashed when they
+    // read it for such a row. They routed the row as NULL too, though, so a table that they split after the column
+    // was added can still lose or repeat old rows at the split boundary.
+    bool old_rows_read_default() const {
+        return has_default_value() && !(is_key() && is_nullable() && default_value() == "NULL");
     }
 
     bool is_virtual_column() const { return _extra_fields && _extra_fields->is_virtual_column; }

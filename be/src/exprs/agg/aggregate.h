@@ -18,6 +18,7 @@
 
 #include "base/simd/simd.h"
 #include "column/column.h"
+#include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "runtime/current_thread.h"
 
@@ -342,6 +343,32 @@ public:
     // value it sees). The aggregator then feeds such a function only the rows that created a new group.
     virtual bool is_first_value_only() const { return false; }
 
+    // Whether every update interface skips a row whose first argument is NULL, so that a caller can drop rows by
+    // making that argument NULL in them (the _if combinator does).
+    virtual bool skips_rows_with_null_first_argument() const { return false; }
+
+    // Like convert_to_serialize_format(), still one intermediate state per row, but a row flagged in `skipped` (1
+    // skips the row, as in update_batch_selectively()) gets the state of an empty group, which adds nothing on merge.
+    // The flags may be taken over, e.g. as the null column of an argument. By default a skipped row becomes a NULL
+    // intermediate: override this if merge() doesn't skip NULL rows.
+    virtual void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                         NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const {
+        convert_to_serialize_format(ctx, src, chunk_size, dst);
+        if (!dst->is_nullable()) {
+            const size_t num_rows = dst->size();
+            dst = NullableColumn::create(std::move(dst), NullColumn::create(num_rows, 0));
+        }
+        auto* nullable_dst = down_cast<NullableColumn*>(dst.get());
+        auto& nulls = nullable_dst->null_column_data();
+        DCHECK_GE(nulls.size(), chunk_size);
+        uint8_t* __restrict tail = nulls.data() + nulls.size() - chunk_size;
+        const uint8_t* __restrict skipped_data = skipped->get_data().data();
+        for (size_t i = 0; i < chunk_size; ++i) {
+            tail[i] |= skipped_data[i];
+        }
+        nullable_dst->update_has_null();
+    }
+
     // Contains a loop with calls to "merge" function.
     // You can collect arguments into array "states"
     // and do a single call to "merge_batch" for devirtualization and inlining.
@@ -600,6 +627,59 @@ public:
         }
     }
 };
+
+// For an aggregate function whose update() folds one value of its first argument into the state. Derived implements
+//     void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
+//                       const Value& value) const;
+// and gets update() and the batch updates from here; columns are there for the other arguments. update() reads the value through
+// GetContainer::get_data(column, row), which unwraps the column with virtual calls for every row; the batch updates
+// unwrap it once per batch. Their callers materialize a constant first argument, so it is never a ConstColumn there.
+template <LogicalType LT, typename State, typename Derived>
+class UnaryAggregateFunctionBatchHelper : public AggregateFunctionBatchHelper<State, Derived> {
+public:
+    // The type update_value() reads its first argument as, for a wrapper that unwraps the column itself.
+    static constexpr LogicalType unary_input_type = LT;
+
+    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
+                size_t row_num) const override {
+        _derived().update_value(ctx, columns, state, GetContainer<LT>::get_data(columns[0], row_num));
+    }
+
+    void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                      AggDataPtr* states) const override {
+        DCHECK(!columns[0]->is_constant());
+        const auto& datas = GetContainer<LT>::get_data(columns[0]);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            _derived().update_value(ctx, columns, states[i] + state_offset, datas[i]);
+        }
+    }
+
+    void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                                  AggDataPtr* states, const Filter& filter) const override {
+        DCHECK(!columns[0]->is_constant());
+        const auto& datas = GetContainer<LT>::get_data(columns[0]);
+        agg_selective::for_each_selected(filter, chunk_size, [&](size_t i) {
+            _derived().update_value(ctx, columns, states[i] + state_offset, datas[i]);
+        });
+    }
+
+    void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                   AggDataPtr __restrict state) const override {
+        DCHECK(!columns[0]->is_constant());
+        const auto& datas = GetContainer<LT>::get_data(columns[0]);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            _derived().update_value(ctx, columns, state, datas[i]);
+        }
+    }
+
+private:
+    const Derived& _derived() const { return static_cast<const Derived&>(*this); }
+};
+
+// Opt-in for NullableAggregateFunctionVariadic to hand chunks to the nested batch updates. Single-state updates
+// first copy out the rows without NULL arguments; grouped updates of chunks with NULL arguments stay per row.
+template <typename State>
+inline constexpr bool IsVariadicBatchUpdateState = false;
 
 using AggregateFunctionPtr = const AggregateFunction*;
 

@@ -50,6 +50,16 @@ SegmentPrefetchWindow::SegmentPrefetchWindow(std::vector<Column> columns, const 
     add_cursors(columns, start_row);
 }
 
+size_t SegmentPrefetchWindow::warmed_rows_submitted_blocks() const {
+    size_t blocks = 0;
+    for (const auto& handle : _row_batch) {
+        if (handle != nullptr) {
+            blocks += handle->submitted_blocks();
+        }
+    }
+    return blocks;
+}
+
 size_t SegmentPrefetchWindow::granted_blocks() const {
     size_t blocks = 0;
     for (const auto& e : _inflight) {
@@ -187,8 +197,7 @@ bool SegmentPrefetchWindow::in_page_cache(const Column& column, const PagePointe
     if (cache == nullptr || !cache->available()) {
         return false;
     }
-    PageCacheHandle handle;
-    return cache->lookup(column.file->page_cache_key(static_cast<int64_t>(page.offset)), &handle);
+    return cache->contains(column.file->page_cache_key(static_cast<int64_t>(page.offset)));
 }
 
 bool SegmentPrefetchWindow::warm(io::SeekableInputStream* file, int64_t offset, int64_t size, bool urgent,

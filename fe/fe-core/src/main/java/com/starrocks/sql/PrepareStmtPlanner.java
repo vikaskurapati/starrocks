@@ -37,6 +37,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.UserVariableHint;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
@@ -75,7 +76,10 @@ public class PrepareStmtPlanner {
                 return StatementPlanner.plan(stmt, session);
             }
             QueryStatement queryStmt = (QueryStatement) stmt;
-            if (!queryStmt.isPointQuery()) {
+            // Every EXECUTE computes the variables of the hints again, a cached plan would keep their first values.
+            boolean hasUserVariableHint = queryStmt.isExistQueryScopeHint()
+                    && queryStmt.getAllQueryScopeHints().stream().anyMatch(UserVariableHint.class::isInstance);
+            if (!queryStmt.isPointQuery() || hasUserVariableHint) {
                 return StatementPlanner.plan(stmt, session);
             }
             if (ResolvedAIFunctionDetector.contains(queryStmt)) {
@@ -100,6 +104,12 @@ public class PrepareStmtPlanner {
                     return planAndCacheExecPlan(executeStmt, stmt, session, prepareStmtContext);
                 } else {
                     ExecPlan execPlan = prepareStmtContext.getExecPlan();
+
+                    // a hit skips StatementPlanner.plan, where a query is authorized, so a privilege revoked since
+                    // the plan was cached would not deny this EXECUTE
+                    if (!session.isBypassAuthorizerCheck()) {
+                        Authorizer.check(queryStmt, session);
+                    }
 
                     // the limit is snapshotted at plan build time; the cached plan cannot serve a session that set one
                     if (session.getSessionVariable().getSqlSelectLimit() != SessionVariable.DEFAULT_SELECT_LIMIT) {
@@ -360,14 +370,23 @@ public class PrepareStmtPlanner {
         logicalOlapScanOperator
                 .buildColumnFilters(predicate);
 
-        // update optimized plan partitionIds and tabletIds with predicates
-        optimizedPlan.getOp().setPredicate(predicate);
-        PhysicalOlapScanOperator physicalOlapScanOperator = (PhysicalOlapScanOperator) optimizedPlan.getOp();
-        physicalOlapScanOperator.setSelectedPartitionId(logicalOlapScanOperator.getSelectedPartitionId());
         List<Long> pruneTabletIds = OptDistributionPruner.pruneTabletIds(logicalOlapScanOperator,
                 logicalOlapScanOperator.getSelectedPartitionId());
+        rebindScan(optimizedPlan, logicalOlapScanOperator, predicate, pruneTabletIds);
+    }
 
-        physicalOlapScanOperator.setSelectedTabletId(pruneTabletIds);
+    static void rebindScan(OptExpression scanExpr, LogicalOlapScanOperator pruned, ScalarOperator predicate,
+                           List<Long> tabletIds) {
+        PhysicalOlapScanOperator scan = (PhysicalOlapScanOperator) scanExpr.getOp();
+        // Fragment translation reuses the range scan's size decision. Even when the tablet ID
+        // stays the same, the next EXECUTE can switch between a small tenant and a hot one.
+        if (scan.getTable() instanceof OlapTable table && table.isRangeDistribution()
+                && scanExpr.getLogicalProperty() != null) {
+            scanExpr.setLogicalProperty(scanExpr.getLogicalProperty().withReboundScan(pruned, tabletIds));
+        }
+        scan.setPredicate(predicate);
+        scan.setSelectedPartitionId(pruned.getSelectedPartitionId());
+        scan.setSelectedTabletId(tabletIds);
     }
 
 }

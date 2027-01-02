@@ -262,6 +262,7 @@ void OlapChunkSource::_init_counter(RuntimeState* state) {
     _del_vec_filter_counter = ADD_CHILD_COUNTER(_runtime_profile, "DelVecFilterRows", TUnit::UNIT, segment_read_name);
     _chunk_copy_timer = ADD_CHILD_TIMER(_runtime_profile, "ChunkCopy", segment_read_name);
     _decompress_timer = ADD_CHILD_TIMER(_runtime_profile, "DecompressT", segment_read_name);
+    _page_decode_timer = ADD_CHILD_TIMER(_runtime_profile, "PageDecodeTime", segment_read_name);
     _rowsets_read_count = ADD_CHILD_COUNTER(_runtime_profile, "RowsetsReadCount", TUnit::UNIT, segment_read_name);
     _segments_read_count = ADD_CHILD_COUNTER(_runtime_profile, "SegmentsReadCount", TUnit::UNIT, segment_read_name);
     _total_columns_data_page_count =
@@ -435,6 +436,31 @@ Status OlapChunkSource::_init_reader_params(const std::vector<std::unique_ptr<Ol
 
 Status OlapChunkSource::_init_scanner_columns(std::vector<uint32_t>& scanner_columns,
                                               std::vector<uint32_t>& reader_columns) {
+    // The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every
+    // real column unused when only the distance is output would leave the storage schema empty; keep one real
+    // column then.
+    auto is_synthetic = [this](const SlotDescriptor* slot) {
+        return _use_vector_index && !_refine_distance && slot->id() == _vector_slot_id;
+    };
+    if (std::any_of(_slots->begin(), _slots->end(), is_synthetic)) {
+        int32_t carrier = -1;
+        bool has_real_output = false;
+        for (auto slot : *_slots) {
+            const int32_t index = is_synthetic(slot) ? -1 : _tablet_schema->field_index(slot->col_name());
+            if (index < 0) {
+                continue;
+            }
+            if (!_unused_output_column_ids.count(index)) {
+                has_real_output = true;
+                break;
+            }
+            carrier = carrier < 0 ? index : std::min(carrier, index);
+        }
+        if (!has_real_output && carrier >= 0) {
+            _unused_output_column_ids.erase(carrier);
+        }
+    }
+
     for (auto slot : *_slots) {
         DCHECK(slot->is_materialized());
         int32_t index;
@@ -635,7 +661,7 @@ Status OlapChunkSource::_init_olap_reader(RuntimeState* runtime_state) {
                 LOG(WARNING) << "Failed to preprocess default_expr in olap_chunk_source: "
                              << preprocess_status.to_string();
             }
-            _tablet_schema = TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy);
+            ASSIGN_OR_RETURN(_tablet_schema, TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy));
         } else {
             _tablet_schema = _tablet->tablet_schema();
         }
@@ -839,6 +865,7 @@ void OlapChunkSource::_update_counter() {
     COUNTER_UPDATE(_io_timer, _reader->stats().io_ns);
     COUNTER_UPDATE(_read_compressed_counter, _reader->stats().compressed_bytes_read_request);
     COUNTER_UPDATE(_decompress_timer, _reader->stats().decompress_ns);
+    COUNTER_UPDATE(_page_decode_timer, _reader->stats().page_decode_ns);
     COUNTER_UPDATE(_read_uncompressed_counter, _reader->stats().uncompressed_bytes_read);
     COUNTER_UPDATE(_bytes_read_counter, _reader->stats().bytes_read);
 

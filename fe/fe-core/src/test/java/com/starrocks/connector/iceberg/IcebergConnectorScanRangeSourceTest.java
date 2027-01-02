@@ -23,6 +23,7 @@ import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoDefaultSource;
+import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.planner.PartitionIdGenerator;
 import com.starrocks.planner.SlotDescriptor;
@@ -39,6 +40,7 @@ import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TIcebergDeleteFile;
 import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.DateType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.VarbinaryType;
 import mockit.Mock;
 import mockit.MockUp;
@@ -78,6 +80,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.starrocks.type.IntegerType.BIGINT;
 import static com.starrocks.type.IntegerType.INT;
@@ -221,6 +226,105 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
                 Assertions.assertEquals(2, mappingId);
             }
         }
+    }
+
+    // Planning ahead runs the first pull of the source on another thread; the scan ranges are the same.
+    @Test
+    public void testPlanningAheadKeepsTheScanRanges() throws Exception {
+        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, "ta_planning_ahead", 2);
+        table.newFastAppend().appendFile(FILE_A).appendFile(FILE_A_2).commit();
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db",
+                "table", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)), table,
+                Maps.newHashMap());
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        table.newScan().planFiles().forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        List<Thread> firstPullThread = new ArrayList<>();
+        CountDownLatch firstPulled = new CountDownLatch(1);
+        RemoteFileInfoSource remote = new RemoteFileInfoDefaultSource(infos) {
+            @Override
+            public boolean hasMoreOutput() {
+                if (firstPullThread.isEmpty()) {
+                    firstPullThread.add(Thread.currentThread());
+                    firstPulled.countDown();
+                }
+                return super.hasMoreOutput();
+            }
+        };
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable, remote,
+                IcebergMORParams.EMPTY, tupleDescriptor, Optional.empty(), PartitionIdGenerator.of(), false, false,
+                false);
+
+        source.startPlanningAhead();
+        // pull only after the pool started the task; earlier, the owner takes it back and pulls itself
+        Assertions.assertTrue(firstPulled.await(10, TimeUnit.SECONDS));
+        List<String> paths = new ArrayList<>();
+        for (TScanRangeLocations locations : source.getSourceOutputs(100)) {
+            paths.add(locations.getScan_range().getHdfs_scan_range().getFull_path());
+        }
+        paths.sort(String::compareTo);
+
+        Assertions.assertEquals(List.of(FILE_A.location(), FILE_A_2.location()), paths);
+        Assertions.assertEquals(1, firstPullThread.size());
+        Assertions.assertNotSame(Thread.currentThread(), firstPullThread.get(0));
+        source.close();
+    }
+
+    // Query cancellation can close the source while the query thread waits for the pull ahead: the close must wait
+    // for the pull too, not close the source under it.
+    @Test
+    public void testCloseWaitsForThePullAheadAnotherCallerWaitsFor() throws Exception {
+        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, "ta_planning_ahead_close", 2);
+        table.newFastAppend().appendFile(FILE_A).commit();
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db",
+                "table", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)), table,
+                Maps.newHashMap());
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        table.newScan().planFiles().forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        CountDownLatch pulling = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean inPull = new AtomicBoolean(false);
+        AtomicBoolean closedDuringPull = new AtomicBoolean(false);
+        RemoteFileInfoSource remote = new RemoteFileInfoDefaultSource(infos) {
+            @Override
+            public boolean hasMoreOutput() {
+                if (pulling.getCount() > 0) {
+                    inPull.set(true);
+                    pulling.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    inPull.set(false);
+                }
+                return super.hasMoreOutput();
+            }
+
+            @Override
+            public void close() {
+                closedDuringPull.compareAndSet(false, inPull.get());
+            }
+        };
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable, remote,
+                IcebergMORParams.EMPTY, tupleDescriptor, Optional.empty(), PartitionIdGenerator.of(), false, false,
+                false);
+
+        source.startPlanningAhead();
+        Assertions.assertTrue(pulling.await(10, TimeUnit.SECONDS));
+        Thread query = new Thread(source::sourceHasMoreOutput);
+        query.start();
+        for (int i = 0; i < 1000 && query.getState() != Thread.State.WAITING; i++) {
+            Thread.sleep(5);
+        }
+        Thread cleanup = new Thread(source::close);
+        cleanup.start();
+        cleanup.join(200);
+        Assertions.assertTrue(cleanup.isAlive(), "close returned while the pull ahead was running");
+        release.countDown();
+        query.join(10000);
+        cleanup.join(10000);
+
+        Assertions.assertFalse(closedDuringPull.get());
     }
 
     // A position delete file is sent with its own format, which may differ from its data file's.
@@ -984,6 +1088,41 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
         // It should NOT be in the extendedColumnSlotIds list
         Assertions.assertFalse(scanRangeSource.getExtendedColumnSlotIds().contains(
                 lastUpdatedSequenceNumberSlot.getId().asInt()));
+    }
+
+    @Test
+    public void testBuildScanRangeFillsTheSampleWeight() throws Exception {
+        TupleDescriptor localTupleDescriptor = new TupleDescriptor(new TupleId(2));
+        SlotDescriptor idSlot = new SlotDescriptor(new SlotId(1), localTupleDescriptor);
+        idSlot.setType(INT);
+        idSlot.setColumn(new Column("id", INT));
+        localTupleDescriptor.addSlot(idSlot);
+
+        SlotDescriptor weightSlot = new SlotDescriptor(new SlotId(2), localTupleDescriptor);
+        weightSlot.setType(FloatType.DOUBLE);
+        weightSlot.setColumn(new Column(IcebergTable.SAMPLE_WEIGHT, FloatType.DOUBLE));
+        localTupleDescriptor.addSlot(weightSlot);
+
+        mockedNativeTableA.newFastAppend().appendFile(FILE_A).commit();
+        List<Column> schema = Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR));
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog",
+                "resource", "db", "table", "", schema, mockedNativeTableA, Maps.newHashMap());
+
+        IcebergConnectorScanRangeSource scanRangeSource = new IcebergConnectorScanRangeSource(icebergTable,
+                RemoteFileInfoDefaultSource.EMPTY, IcebergMORParams.EMPTY, localTupleDescriptor, Optional.empty(),
+                PartitionIdGenerator.of(), false, false);
+
+        FileScanTask plain = Lists.newArrayList(mockedNativeTableA.newScan().planFiles()).get(0);
+        long partitionId = scanRangeSource.addPartition(plain);
+        int slot = weightSlot.getId().asInt();
+        // a task of a weighted sample hands its weight to the scan, any other task 1
+        FileScanTask sampled = new IcebergSampledScanTask(plain, 0.25);
+        THdfsScanRange sampledRange = scanRangeSource.buildScanRange(sampled, sampled.file(), partitionId);
+        Assertions.assertEquals(0.25,
+                sampledRange.getExtended_columns().get(slot).getNodes().get(0).getFloat_literal().getValue());
+        THdfsScanRange plainRange = scanRangeSource.buildScanRange(plain, plain.file(), partitionId);
+        Assertions.assertEquals(1.0,
+                plainRange.getExtended_columns().get(slot).getNodes().get(0).getFloat_literal().getValue());
     }
 
     @Test
@@ -1965,6 +2104,54 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
                 Types.NestedField.optional(1, "q", Types.DoubleType.get()))).withSpecId(0).identity("q").build();
         Assertions.assertEquals(IcebergConnectorScanRangeSource.buildPartitionKey(byFloatQ, partition(1.5f)),
                 IcebergConnectorScanRangeSource.buildPartitionKey(byDoubleQ, partition(1.5d)));
+    }
+
+    // Every split of a data file carries that file's shuffle key, so all its rows hash alike.
+    @Test
+    public void testFileShuffleKeyColumnsFilledPerFile() throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "data", Types.StringType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).bucket("id", 16).build();
+        TestTables.TestTable nativeTable = create(schema, spec, "t_file_shuffle_key", 2);
+        org.apache.iceberg.PartitionKey bucket7 = new org.apache.iceberg.PartitionKey(spec, schema);
+        bucket7.set(0, 7);
+        nativeTable.newFastAppend().appendFile(DataFiles.builder(spec).withPath("/path/to/id_bucket=7/a.parquet")
+                .withFileSizeInBytes(2000).withPartition(bucket7).withRecordCount(10).build()).commit();
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db",
+                "table", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)), nativeTable,
+                Maps.newHashMap());
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(6));
+        List<SlotDescriptor> keySlots = Lists.newArrayList();
+        int slotId = 1;
+        for (Column keyColumn : IcebergFileShuffleKey.buildKeyColumns(icebergTable)) {
+            SlotDescriptor slot = new SlotDescriptor(new SlotId(slotId++), desc);
+            slot.setType(keyColumn.getType());
+            slot.setColumn(keyColumn);
+            desc.addSlot(slot);
+            keySlots.add(slot);
+        }
+        IcebergConnectorScanRangeSource scanRangeSource = new IcebergConnectorScanRangeSource(icebergTable,
+                RemoteFileInfoDefaultSource.EMPTY, IcebergMORParams.EMPTY, desc, Optional.empty(),
+                PartitionIdGenerator.of(), false, false);
+
+        FileScanTask fileTask = Lists.newArrayList(nativeTable.newScan().planFiles()).get(0);
+        List<FileScanTask> splits = Lists.newArrayList(fileTask.split(1000));
+        Assertions.assertEquals(2, splits.size());
+        List<Map<Integer, TExpr>> keysBySplit = Lists.newArrayList();
+        for (FileScanTask split : splits) {
+            THdfsScanRange range = scanRangeSource.buildScanRange(split, split.file(), scanRangeSource.addPartition(split));
+            Map<Integer, TExpr> keys = Maps.newHashMap();
+            for (SlotDescriptor slot : keySlots) {
+                Assertions.assertTrue(range.getExtended_columns().containsKey(slot.getId().asInt()), slot.getColumn().getName());
+                keys.put(slot.getId().asInt(), range.getExtended_columns().get(slot.getId().asInt()));
+            }
+            keysBySplit.add(keys);
+        }
+        Assertions.assertEquals(keysBySplit.get(0), keysBySplit.get(1));
+        // the bucket value, not a NULL: the key values themselves are checked in IcebergFileShuffleKeyTest
+        Assertions.assertEquals(7, keysBySplit.get(0).get(keySlots.get(1).getId().asInt()).getNodes().get(0)
+                .getInt_literal().getValue());
     }
 
     // Only the column the equality delete rewrite adds is the partition key; a real column of that name is not.

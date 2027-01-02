@@ -25,7 +25,7 @@ import java.util.List;
  * keeps or drops whole files, i.e. references only identity partition columns. The source column of a partition
  * transform, or a column partitioned by a transform under an older spec, varies inside a file.
  */
-public class IcebergMinMaxOptPredicatePlanTest extends ConnectorPlanTestBase {
+public class IcebergMinMaxOptPredicatePlanTest extends IcebergOnlyPlanTestBase {
 
     private boolean usesMinMaxOpt(String sql) throws Exception {
         ExecPlan plan = getExecPlan(sql);
@@ -62,5 +62,14 @@ public class IcebergMinMaxOptPredicatePlanTest extends ConnectorPlanTestBase {
         // month(ts) evolved to identity(ts): files of the month spec still hold many ts values
         Assertions.assertFalse(usesMinMaxOpt("select min(id), max(id) from " +
                 "iceberg0.partitioned_transforms_db.t0_date_month_identity_evolution where ts = '2022-01-01 00:00:00'"));
+    }
+
+    @Test
+    public void testGroupByIdentityAfterTransformEvolutionDisablesMinMaxOpt() throws Exception {
+        // the read spec groups by identity(ts), but files of the month spec hold many ts values
+        Assertions.assertFalse(usesMinMaxOpt("select ts, min(id), max(id) from " +
+                "iceberg0.partitioned_transforms_db.t0_month_to_identity_evolution group by ts"));
+        Assertions.assertTrue(usesMinMaxOpt(
+                "select date, min(id), max(id) from iceberg0.partitioned_db.t1 group by date"));
     }
 }

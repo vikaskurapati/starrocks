@@ -29,6 +29,7 @@
 
 #include "base/bthreads/util.h"
 #include "base/coding.h"
+#include "base/container/lru_cache.h"
 #include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/path/filesystem_util.h"
@@ -58,13 +59,16 @@
 #include "storage/lake/versioned_tablet.h"
 #include "storage/protobuf_file.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
+#include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "storage_primitive/chunk_iterator.h"
 #include "test_util.h"
 #include "types/datum.h"
 
@@ -74,6 +78,7 @@
 #include "compute_env/staros/staros_worker.h"
 #include "compute_env/staros/staros_worker_runtime.h"
 #include "script/script.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -1137,8 +1142,6 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_duplicate_column_id_or_name) {
     req.tablet_schema.__set_schema_hash(270068375);
     req.tablet_schema.__set_short_key_column_count(2);
     req.tablet_schema.__set_keys_type(TKeysType::DUP_KEYS);
-    TColumnType col_type;
-    col_type.__set_type(TPrimitiveType::SMALLINT);
     req.tablet_schema.columns.resize(2);
     auto& c0 = req.tablet_schema.columns[0];
     c0.__set_is_key(true);
@@ -1146,7 +1149,7 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_duplicate_column_id_or_name) {
     c0.__set_column_name("c0");
     c0.__set_aggregation_type(TAggregationType::NONE);
     c0.__set_col_unique_id(0);
-    c0.__set_column_type(col_type);
+    c0.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
     auto& c1 = req.tablet_schema.columns[1];
     c1 = c0;
     c1.__set_column_name("c1");
@@ -1680,20 +1683,20 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c1 = req.tablet_schema.columns.emplace_back();
         c1.column_name = "c1";
         c1.is_key = false;
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.is_allow_null = false;
         c1.default_value = "10";
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -1718,26 +1721,26 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c3 = req.tablet_schema.columns.emplace_back();
         c3.column_name = "c3";
         c3.is_key = false;
-        c3.column_type.type = TPrimitiveType::DOUBLE;
+        c3.__set_type_desc(ExprsTestHelper::DoubleTTypeDesc);
         c3.is_allow_null = false;
 
         auto& c1 = req.tablet_schema.columns.emplace_back();
         c1.column_name = "c1";
         c1.is_key = false;
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.is_allow_null = false;
         c1.default_value = "10";
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -1768,19 +1771,19 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c3 = req.tablet_schema.columns.emplace_back();
         c3.column_name = "c3";
         c3.is_key = false;
-        c3.column_type.type = TPrimitiveType::DOUBLE;
+        c3.__set_type_desc(ExprsTestHelper::DoubleTTypeDesc);
         c3.is_allow_null = false;
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -2629,6 +2632,37 @@ TEST_F(LakeTabletManagerTest, put_bundle_preserves_legacy_segment_filenames) {
     EXPECT_EQ("real_seg.dat", got->rowsets(0).segment_metas(0).filename());
 }
 
+// Rolling upgrade: the BE that computes a tablet's metadata and the BE that saves it can run different
+// versions. The first rowset comes from a pre-feature BE that published a row-mode partial update loaded by a
+// newer BE: it replaced the partial segment in the legacy arrays only. The second one comes from a newer BE
+// that sent segment_metas without the legacy arrays.
+TEST_F(LakeTabletManagerTest, segment_replaced_by_pre_feature_be_survives_save_and_load) {
+    auto tablet_id = next_id();
+    std::map<int64_t, TabletMetadataPB> metadatas;
+    auto& metadata = metadatas[tablet_id];
+    metadata.set_id(tablet_id);
+    metadata.set_version(2);
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_keys_type(PRIMARY_KEYS);
+    auto* replaced = metadata.add_rowsets();
+    replaced->add_segment_metas()->set_filename("partial.dat");
+    replaced->add_deprecated_segments("full.dat");
+    metadata.add_rowsets()->add_segment_metas()->set_filename("seg.dat");
+
+    // A pre-feature BE saves version 3 as it received it, a newer BE saves version 2.
+    auto metadata_v3 = metadata;
+    metadata_v3.set_version(3);
+    ASSERT_OK(ProtobufFile(_tablet_manager->tablet_metadata_location(tablet_id, 3)).save(metadata_v3));
+    ASSERT_OK(_tablet_manager->put_bundle_tablet_metadata(metadatas));
+
+    for (int64_t version : {2, 3}) {
+        ASSIGN_OR_ABORT(auto got, _tablet_manager->get_tablet_metadata(tablet_id, version));
+        ASSERT_EQ(2, got->rowsets_size());
+        EXPECT_EQ("full.dat", got->rowsets(0).segment_metas(0).filename()) << "version " << version;
+        EXPECT_EQ("seg.dat", got->rowsets(1).segment_metas(0).filename()) << "version " << version;
+    }
+}
+
 // Layer C (after_load extend) on the aggregate receive path: a sparse legacy rowset
 // (segment_metas_size() < deprecated_segments_size()) must keep ALL segment names. Without the
 // after_load in put_bundle_tablet_metadata, the no-extend before_save would truncate the tail.
@@ -3133,7 +3167,7 @@ TCreateTabletReq build_create_tablet_request(int64_t tablet_id, int64_t index_id
     auto& c0 = req.tablet_schema.columns.emplace_back();
     c0.column_name = "c0";
     c0.is_key = true;
-    c0.column_type.type = TPrimitiveType::BIGINT;
+    c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     c0.is_allow_null = false;
 
     return req;
@@ -3460,6 +3494,50 @@ TEST_F(LakeTabletManagerTest, load_segment_schema_mismatch_preserves_newer_repla
     EXPECT_EQ(1, callback_count);
 }
 
+// The segment metadata cache sizes itself by the charge each segment reports, and Segment::mem_usage() adds up what
+// its column readers report instead of walking them. The charge must still move with mem_usage() when an iterator
+// init loads the column indexes with the cache size updated in batch mode, and equal it when the entry leaves.
+TEST_F(LakeTabletManagerTest, segment_cache_charge_follows_column_index_loads) {
+    ASSIGN_OR_ABORT(auto data, write_segment_schema_cache_test_data(_tablet_manager));
+    const auto cache_key = starrocks::lake::MetacacheKey::TEST_from_string(data.file_info.cache_key());
+    auto* metacache = _tablet_manager->metacache();
+    size_t footer_hint = 16 * 1024;
+    ASSIGN_OR_ABORT(auto segment, _tablet_manager->load_segment(data.file_info, 0, &footer_hint, LakeIOOptions{},
+                                                                /*fill_meta_cache=*/true, data.full_schema));
+    ASSERT_EQ(segment.get(), metacache->lookup_segment(cache_key).get());
+    const size_t opened_cache_usage = metacache->segment_metadata_memory_usage();
+    const size_t opened_mem_usage = segment->mem_usage();
+
+    {
+        auto schema = ChunkHelper::convert_schema(data.full_schema);
+        SegmentReadOptions read_opts;
+        read_opts.fs = data.fs;
+        OlapReaderStatistics stats;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, read_opts));
+        auto chunk = ChunkFactory::new_chunk(schema, 16);
+        ASSERT_OK(iter->get_next(chunk.get()));
+        ASSERT_EQ(3, chunk->num_rows());
+        iter->close();
+    }
+    ASSERT_TRUE(segment->column_with_uid(0)->has_loaded_ordinal_index());
+    ASSERT_TRUE(segment->column_with_uid(1)->has_loaded_ordinal_index());
+    const size_t read_mem_usage = segment->mem_usage();
+    // Otherwise the checks below would hold even if no load reached the cache.
+    ASSERT_NE(opened_mem_usage, read_mem_usage);
+
+    // The charge moved by exactly what mem_usage() moved...
+    EXPECT_EQ(static_cast<int64_t>(read_mem_usage) - static_cast<int64_t>(opened_mem_usage),
+              static_cast<int64_t>(metacache->segment_metadata_memory_usage()) -
+                      static_cast<int64_t>(opened_cache_usage));
+    // ...and is mem_usage() itself: erasing the entry gives back that much, plus the handle and key the cache charges
+    // for every entry.
+    const size_t cache_usage_before_erase = metacache->segment_metadata_memory_usage();
+    metacache->erase(cache_key);
+    EXPECT_EQ(read_mem_usage + LRUCache::key_handle_size(CacheKey(cache_key.view())),
+              cache_usage_before_erase - metacache->segment_metadata_memory_usage());
+}
+
 #ifdef USE_STAROS
 class MockStarOSWorker : public StarOSWorker {
 public:
@@ -3518,6 +3596,78 @@ TEST_F(LakeTabletManagerTest, tablet_schema_load_from_remote) {
     EXPECT_EQ(st.value()->num_columns(), 2);
     EXPECT_EQ(st.value()->column(0).name(), "c0");
     EXPECT_EQ(st.value()->column(1).name(), "c1");
+}
+
+// SCHEMA_{id} is a headerless protobuf, so a truncated file often still parses, as a schema that lacks the
+// trailing fields. Every strict prefix must fail to load and must not reach the schema caches.
+TEST_F(LakeTabletManagerTest, truncated_schema_file_is_corruption) {
+    const int64_t tablet_id = next_id();
+    TabletSchemaPB schema_pb;
+    schema_pb.set_id(next_id());
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(65535);
+    for (int i = 0; i < 3; i++) {
+        auto* column = schema_pb.add_column();
+        column->set_unique_id(i);
+        column->set_name(fmt::format("c{}", i));
+        column->set_type("INT");
+        column->set_is_key(i == 0);
+        column->set_is_nullable(false);
+    }
+
+    std::shared_ptr<StarOSWorker> origin_worker = get_staros_worker();
+    set_staros_worker_for_test(std::make_shared<MockStarOSWorker>());
+    DeferOp op([origin_worker] { set_staros_worker_for_test(origin_worker); });
+    auto* worker = dynamic_cast<MockStarOSWorker*>(get_staros_worker().get());
+    staros::starlet::ShardInfo shard_info;
+    shard_info.id = tablet_id;
+    shard_info.properties.emplace("indexId", std::to_string(schema_pb.id()));
+    EXPECT_CALL(*worker, _fetch_shard_info_from_remote(tablet_id)).WillRepeatedly(::testing::Return(shard_info));
+
+    ASSERT_OK(FileSystem::Default()->create_dir_recursive(_location_provider->root_location(tablet_id)));
+    const auto path = _location_provider->schema_file_location(tablet_id, schema_pb.id());
+    // The bytes every released version writes, spelled out so that a format change breaks this test.
+    const std::string content = schema_pb.SerializeAsString();
+    auto write_file = [&](size_t size) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(content.data(), size);
+        out.close();
+        ASSERT_TRUE(out.good());
+    };
+
+    int parsable_prefixes = 0;
+    for (size_t size = 0; size < content.size(); size++) {
+        SCOPED_TRACE(fmt::format("truncated to {} of {} bytes", size, content.size()));
+        parsable_prefixes += TabletSchemaPB().ParseFromArray(content.data(), size);
+        write_file(size);
+        auto res = _tablet_manager->get_tablet_schema(tablet_id);
+        ASSERT_TRUE(res.status().is_corruption()) << res.status();
+        ASSERT_EQ(nullptr, _tablet_manager->get_cached_schema(schema_pb.id()));
+    }
+    // 0 bytes and the end of each column at least, otherwise the loop only exercised parse errors.
+    ASSERT_GE(parsable_prefixes, 4);
+
+    // The complete headerless file still loads.
+    write_file(content.size());
+    ASSIGN_OR_ABORT(auto schema, _tablet_manager->get_tablet_schema(tablet_id));
+    EXPECT_EQ(schema_pb.id(), schema->id());
+    EXPECT_EQ(3, schema->num_columns());
+    EXPECT_NE(nullptr, _tablet_manager->get_cached_schema(schema_pb.id()));
+
+    // create_schema_file() keeps writing that format, which older versions can read.
+    ASSERT_OK(_tablet_manager->create_schema_file(tablet_id, schema_pb));
+    ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto written, file->read_all());
+    EXPECT_EQ(content, written);
+}
+
+// Truncation detection of the SCHEMA file relies on `id` being serialized last.
+TEST_F(LakeTabletManagerTest, tablet_schema_pb_id_has_largest_field_number) {
+    const auto* descriptor = TabletSchemaPB::descriptor();
+    for (int i = 0; i < descriptor->field_count(); i++) {
+        EXPECT_LE(descriptor->field(i)->number(), TabletSchemaPB::kIdFieldNumber) << descriptor->field(i)->name();
+    }
 }
 
 // A version-1 read without a version-1 file resolves the tablet's shard to build the metadata. StarMgr

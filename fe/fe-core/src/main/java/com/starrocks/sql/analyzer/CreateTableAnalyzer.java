@@ -70,6 +70,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.common.EngineType;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -92,6 +93,14 @@ public class CreateTableAnalyzer {
     private static final Logger LOG = LoggerFactory.getLogger(CreateTableAnalyzer.class);
 
     public static void analyze(CreateTableStmt statement, ConnectContext context) {
+        analyze(statement, context, false);
+    }
+
+    static void analyzeForCtas(CreateTableStmt statement, ConnectContext context) {
+        analyze(statement, context, true);
+    }
+
+    private static void analyze(CreateTableStmt statement, ConnectContext context, boolean fromCtas) {
         TableRef tableRef = statement.getTableRef();
         if (tableRef == null) {
             throw new SemanticException("Table reference cannot be null");
@@ -137,7 +146,7 @@ public class CreateTableAnalyzer {
         analyzePartitionDesc(statement);
         analyzeDistributionDesc(statement);
         analyzeSortKeys(statement); // analyzeSortKeys must be called after analyzeDistributionDesc
-        analyzeColumnRef(statement, catalogName);
+        analyzeColumnRef(statement, catalogName, fromCtas);
 
         if (statement.isHasGeneratedColumn()) {
             analyzeGeneratedColumn(statement, context);
@@ -265,7 +274,7 @@ public class CreateTableAnalyzer {
         }
     }
 
-    private static void analyzeColumnRef(CreateTableStmt statement, String catalogName) {
+    private static void analyzeColumnRef(CreateTableStmt statement, String catalogName, boolean fromCtas) {
         String engineName = statement.getEngineName();
         boolean isPaimon = engineName.equalsIgnoreCase(Table.TableType.PAIMON.name());
         KeysDesc keysDesc = statement.getKeysDesc();
@@ -293,7 +302,14 @@ public class CreateTableAnalyzer {
                                 "We strongly recommend that you use catalog to access external data", name));
                     }
                 }
-                ColumnDefAnalyzer.analyze(columnDef, statement.isOlapEngine());
+                boolean allowNativeGeo = Config.enable_experimental_geo_table
+                        && (columnDef.isExplicitSqlType() || (fromCtas && columnDef.getType() instanceof GeoType));
+                if (allowNativeGeo && columnDef.getType() instanceof GeoType) {
+                    ColumnDefAnalyzer.validateNativeGeoColumn(columnDef, statement.isOlapEngine()
+                            && !statement.isExternal() && CatalogMgr.isInternalCatalog(catalogName),
+                            keysDesc == null ? null : keysDesc.getKeysType(), !fromCtas);
+                }
+                ColumnDefAnalyzer.analyze(columnDef, statement.isOlapEngine(), allowNativeGeo);
             } catch (AnalysisException e) {
                 LOG.error("Column definition analyze failed.", e);
                 throw new SemanticException(e.getMessage());
@@ -954,7 +970,6 @@ public class CreateTableAnalyzer {
                         new RelationFields(columns.stream().map(col -> new Field(
                                         col.getName(), col.getType(), tableNameObject, null))
                                 .collect(Collectors.toList()))), context);
-                SavedSqlGeoValidator.validate(expr);
                 AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                         expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 

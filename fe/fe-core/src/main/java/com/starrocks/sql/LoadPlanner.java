@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionNames;
@@ -29,11 +30,10 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.IdGenerator;
 import com.starrocks.common.LoadException;
+import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DebugUtil;
-import com.starrocks.common.util.concurrent.lock.LockType;
-import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.load.EtlJobType;
 import com.starrocks.load.Load;
@@ -54,7 +54,9 @@ import com.starrocks.planner.StreamLoadScanNode;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -66,6 +68,7 @@ import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TBrokerFileStatus;
+import com.starrocks.thrift.TKafkaScanRange;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TPartitionType;
 import com.starrocks.thrift.TResultSinkType;
@@ -137,6 +140,9 @@ public class LoadPlanner {
     // Routine load related structs
     TRoutineLoadTask routineLoadTask;
     private TPartialUpdateMode partialUpdateMode = TPartialUpdateMode.ROW_MODE;
+    // Flexible partial update: each row updates only the columns present in it. Only a stream load planned on
+    // the pipeline engine (Config.enable_pipeline_stream_load) reaches this planner with it.
+    private boolean flexiblePartialUpdate = false;
 
     private final ComputeResource computeResource;
 
@@ -153,6 +159,8 @@ public class LoadPlanner {
     private int batchWriteIntervalMs;
     private ImmutableMap<String, String> batchWriteParameters;
     private Set<Long> batchWriteBackendIds;
+    // Only valid for routine load in the coordinated execution mode: <node id, the Kafka partitions it consumes>
+    private List<Pair<Long, TKafkaScanRange>> kafkaScanRanges;
 
     @VisibleForTesting
     public LoadPlanner(long loadJobId, TUniqueId loadId, long txnId, long dbId, OlapTable destTable,
@@ -240,6 +248,7 @@ public class LoadPlanner {
         this.sessionVariables = sessionVariables;
         this.computeResource = streamLoadInfo.getComputeResource();
         this.mergeConditionStr = streamLoadInfo.getMergeConditionStr();
+        this.flexiblePartialUpdate = streamLoadInfo.isFlexiblePartialUpdate();
     }
 
     public LoadPlanner(long loadJobId, TUniqueId loadId, long txnId, long dbId, String dbName, OlapTable destTable,
@@ -283,6 +292,12 @@ public class LoadPlanner {
         this.syncStreamLoadBackendId = syncStreamLoadBackendId;
     }
 
+    // Plans a routine load round in the coordinated execution mode: one scan range per instance, each on its node
+    // and consuming its Kafka partitions into its own pipe. The planner must be built with one instance per range.
+    public void setKafkaScanRanges(List<Pair<Long, TKafkaScanRange>> kafkaScanRanges) {
+        this.kafkaScanRanges = kafkaScanRanges;
+    }
+
     public void setPartialUpdateMode(TPartialUpdateMode mode) {
         this.partialUpdateMode = mode;
     }
@@ -296,8 +311,8 @@ public class LoadPlanner {
     }
 
     /**
-     * {@link #plan()} under the destination table's READ lock, for a caller that holds no table or database lock of its
-     * own: the transaction stream load (StreamLoadTask).
+     * {@link #plan()} under the READ locks of the destination table and the dictionary tables planning reads, for a
+     * caller that holds no table or database lock of its own: the transaction stream load (StreamLoadTask).
      *
      * <p>The load's slots (the tuple descriptor) and the sink's schema param -- the index columns and the schema id the
      * BE writes with, see OlapTableSink#complete -- must come from one version of the table schema. A fast schema
@@ -307,18 +322,23 @@ public class LoadPlanner {
      * does not take it itself because a file load's scan node set-up may reach remote storage.
      */
     public void planUnderTableLock() throws StarRocksException {
-        Locker locker = new Locker();
-        locker.lockTableWithIntensiveDbLock(dbId, destTable.getId(), LockType.READ);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+        if (db == null) {
+            throw new MetaNotFoundException("db " + dbId + " does not exist");
+        }
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) destTable, columnDescs,
+                streamLoadInfo == null ? null : streamLoadInfo.getWhereExpr(), -1);
         try {
             plan();
         } finally {
-            locker.unLockTableWithIntensiveDbLock(dbId, destTable.getId(), LockType.READ);
+            locker.unlock();
         }
     }
 
     public void plan() throws StarRocksException {
         // 1. Generate tuple descriptor
         OlapTable olapDestTable = (OlapTable) destTable;
+        olapDestTable.checkSyncMvsWritable();
         List<Column> destColumns = Lists.newArrayList();
         if (isPrimaryKey && partialUpdate) {
             if (((OlapTable) destTable).hasRowStorageType() && partialUpdate &&
@@ -341,11 +361,17 @@ public class LoadPlanner {
         } else if (!isPrimaryKey && partialUpdate) {
             throw new DdlException("Only primary key table support partial update");
         }
+        // Flexible partial update: planned as asked or the load fails, never silently planned as a plain partial
+        // update. StreamLoadScanNode reads the same StreamLoadInfo flag.
+        flexiblePartialUpdate = Load.resolveFlexiblePartialUpdate(destTable, flexiblePartialUpdate, mergeConditionStr,
+                columnDescs, streamLoadInfo == null ? null : streamLoadInfo.getWhereExpr());
         List<Boolean> isMissAutoIncrementColumn = Lists.newArrayList();
         if (partialUpdate) {
             if (this.etlJobType == EtlJobType.BROKER) {
                 destColumns = Load.getPartialUpateColumns(destTable, fileGroups.get(0).getColumnExprList(),
                         isMissAutoIncrementColumn);
+            } else if (flexiblePartialUpdate) {
+                destColumns = Load.getFlexiblePartialUpdateColumns(destTable, columnDescs);
             } else {
                 destColumns = Load.getPartialUpateColumns(destTable, columnDescs, isMissAutoIncrementColumn);
             }
@@ -355,6 +381,12 @@ public class LoadPlanner {
 
         if (isMissAutoIncrementColumn.size() != 0) {
             this.missAutoIncrementColumn = isMissAutoIncrementColumn.get(0);
+        }
+        // A routine load round in the coordinated execution mode checks its merge condition against the columns it
+        // loads now, as StreamLoadPlanner does for every task of the classic mode: the condition column may have been
+        // dropped since the job was created, or left out of the columns of a partial update.
+        if (kafkaScanRanges != null) {
+            Load.checkMergeCondition(mergeConditionStr, olapDestTable, destColumns, missAutoIncrementColumn);
         }
 
         generateTupleDescriptor(destColumns, isPrimaryKey);
@@ -457,6 +489,13 @@ public class LoadPlanner {
         }
         // Add op type slotdesc for primary tabale
         if (isPrimaryKey) {
+            if (flexiblePartialUpdate) {
+                // The per-row column-set id, immediately before "__op" so that "__op" stays the last column.
+                SlotDescriptor csetSlot = descTable.addSlotDescriptor(tupleDesc);
+                csetSlot.setIsMaterialized(true);
+                csetSlot.setColumn(new Column(Load.LOAD_CSET_COLUMN, IntegerType.SMALLINT));
+                csetSlot.setIsNullable(false);
+            }
             SlotDescriptor slotDesc = descTable.addSlotDescriptor(tupleDesc);
             slotDesc.setIsMaterialized(true);
             slotDesc.setColumn(new Column(Load.LOAD_OP_COLUMN, IntegerType.TINYINT));
@@ -487,6 +526,9 @@ public class LoadPlanner {
             streamScanNode.setSyncStreamLoadBackendId(syncStreamLoadBackendId);
             if (enableBatchWrite) {
                 streamScanNode.setBatchWrite(batchWriteIntervalMs, batchWriteParameters, batchWriteBackendIds);
+            }
+            if (kafkaScanRanges != null) {
+                streamScanNode.setKafkaScanRanges(kafkaScanRanges);
             }
             streamScanNode.setUseVectorizedLoad(true);
             streamScanNode.init(descTable);
@@ -529,6 +571,13 @@ public class LoadPlanner {
             boolean enableAutomaticPartition;
             if (fileGroups != null && fileGroups.stream().anyMatch(BrokerFileGroup::isSpecifyPartition)) {
                 enableAutomaticPartition = false;
+            } else if (streamLoadInfo != null && streamLoadInfo.isSpecifiedPartitions()
+                    && !streamLoadInfo.getPartitions().getPartitionNames().isEmpty()) {
+                // A stream or routine load that names its partitions writes only to them, as StreamLoadPlanner plans
+                // it: the BE filters a row outside them. With automatic partitioning on, the BE asks the FE for that
+                // row's partition instead, which creates one or hands back an existing one the load did not name.
+                // A header of only commas names none, and getAllPartitionIds() returns all of the table's partitions.
+                enableAutomaticPartition = false;
             } else {
                 enableAutomaticPartition = olapTable.supportedAutomaticPartition();
             }
@@ -548,6 +597,7 @@ public class LoadPlanner {
             if (olapTable.getAutomaticBucketSize() > 0) {
                 ((OlapTableSink) dataSink).setAutomaticBucketSize(olapTable.getAutomaticBucketSize());
             }
+            ((OlapTableSink) dataSink).setFlexiblePartialUpdate(flexiblePartialUpdate);
             if (completeTabletSink) {
                 ((OlapTableSink) dataSink).init(loadId, txnId, dbId, timeoutS);
                 ((OlapTableSink) dataSink).setPartialUpdateMode(partialUpdateMode);

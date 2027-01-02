@@ -46,6 +46,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.LoadException;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.common.util.LogBuilder;
@@ -58,13 +59,22 @@ import com.starrocks.load.LoadJobRedaction;
 import com.starrocks.load.LoadJobVisibility;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.AlterLoadJobOperationLog;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.LoadJobPB;
+import com.starrocks.persist.proto.LoadMgrPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
@@ -96,6 +106,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
@@ -208,16 +219,25 @@ public class LoadMgr implements MemoryTrackable {
     }
 
     protected void addLoadJob(LoadJob loadJob) {
-        idToLoadJob.put(loadJob.getId(), loadJob);
-        long dbId = loadJob.getDbId();
-        if (!dbIdToLabelToLoadJobs.containsKey(dbId)) {
-            dbIdToLabelToLoadJobs.put(loadJob.getDbId(), new ConcurrentHashMap<>());
-        }
-        Map<String, List<LoadJob>> labelToLoadJobs = dbIdToLabelToLoadJobs.get(dbId);
-        if (!labelToLoadJobs.containsKey(loadJob.getLabel())) {
-            labelToLoadJobs.put(loadJob.getLabel(), new ArrayList<>());
-        }
-        labelToLoadJobs.get(loadJob.getLabel()).add(loadJob);
+        addLoadJobs(loadJob.getDbId(), loadJob.getLabel(), List.of(loadJob));
+    }
+
+    // Adds jobs that all have this database and label. INSERT registration and journal replay get here without the
+    // write lock, while readers scan the lists under the read lock. Every change to a database's labels runs inside
+    // compute on its entry, and the lists are copy-on-write, so a scan works on a snapshot of each list.
+    private void addLoadJobs(long dbId, String label, List<LoadJob> loadJobs) {
+        dbIdToLabelToLoadJobs.compute(dbId, (id, labelToLoadJobs) -> {
+            // The jobs go into idToLoadJob first, inside this compute, so a scan that lists a job under its label also
+            // finds it by its id. The cleanup finds the jobs to remove in idToLoadJob and removes their label entries
+            // in a computeIfPresent on this database, which waits for this compute, so no label entry stays behind.
+            for (LoadJob loadJob : loadJobs) {
+                idToLoadJob.put(loadJob.getId(), loadJob);
+            }
+            Map<String, List<LoadJob>> labels = labelToLoadJobs != null ? labelToLoadJobs : new ConcurrentHashMap<>();
+            // one copy of the label's list for all the jobs
+            labels.computeIfAbsent(label, k -> new CopyOnWriteArrayList<>()).addAll(loadJobs);
+            return labels;
+        });
     }
 
     public void recordFinishedOrCancelledLoadJob(long jobId, EtlJobType jobType, String failMsg, String trackingUrl)
@@ -237,6 +257,20 @@ public class LoadMgr implements MemoryTrackable {
         } else {
             throw new LoadException("Unknown job type [" + jobType.name() + "]");
         }
+    }
+
+    /**
+     * Records the final state of an INSERT job like {@link #recordFinishedOrCancelledLoadJob}, unless the job has
+     * already ended or is gone: a job is removed only after it ended. The check and the write are made under the job's
+     * lock, so of two callers that end a job at the same time, such as a ROLLBACK and {@link #endResidualInsertJobs},
+     * only the first records its final state.
+     *
+     * @return whether this call recorded the final state
+     */
+    public boolean tryRecordFinishedOrCancelledInsertJob(long jobId, String failMsg, String trackingUrl) {
+        LoadJob loadJob = getLoadJob(jobId);
+        return loadJob instanceof InsertLoadJob
+                && ((InsertLoadJob) loadJob).trySetLoadFinishOrCancel(failMsg, trackingUrl);
     }
 
     public static class EstimateStats {
@@ -333,7 +367,7 @@ public class LoadMgr implements MemoryTrackable {
             LOG.info("remove expired job: {}", job);
             writeLock();
             try {
-                unprotectedRemoveJobReleatedMeta(job);
+                unprotectedRemoveJobRelatedMeta(job);
             } finally {
                 writeUnlock();
             }
@@ -354,7 +388,7 @@ public class LoadMgr implements MemoryTrackable {
             LOG.info("remove expired job: {}", job);
             writeLock();
             try {
-                unprotectedRemoveJobReleatedMeta(job);
+                unprotectedRemoveJobRelatedMeta(job);
             } finally {
                 writeUnlock();
             }
@@ -392,16 +426,15 @@ public class LoadMgr implements MemoryTrackable {
                 .count();
     }
 
-    private void unprotectedRemoveJobReleatedMeta(LoadJob job) {
+    private void unprotectedRemoveJobRelatedMeta(LoadJob job) {
         long dbId = job.getDbId();
         String label = job.getLabel();
 
         // 1. remove from idToLoadJob
         idToLoadJob.remove(job.getId());
 
-        // 2. remove from dbIdToLabelToLoadJobs
-        Map<String, List<LoadJob>> labelToLoadJobs = dbIdToLabelToLoadJobs.get(dbId);
-        if (labelToLoadJobs != null) {
+        // 2. remove from dbIdToLabelToLoadJobs, atomically with addLoadJob on this database's entry
+        dbIdToLabelToLoadJobs.computeIfPresent(dbId, (id, labelToLoadJobs) -> {
             List<LoadJob> sameLabelJobs = labelToLoadJobs.get(label);
             if (sameLabelJobs != null) {
                 sameLabelJobs.remove(job);
@@ -409,10 +442,8 @@ public class LoadMgr implements MemoryTrackable {
                     labelToLoadJobs.remove(label);
                 }
             }
-            if (labelToLoadJobs.isEmpty()) {
-                dbIdToLabelToLoadJobs.remove(dbId);
-            }
-        }
+            return labelToLoadJobs.isEmpty() ? null : labelToLoadJobs;
+        });
         // 3. remove spark launcher log
         if (job instanceof SparkLoadJob) {
             ((SparkLoadJob) job).clearSparkLauncherLog();
@@ -430,7 +461,8 @@ public class LoadMgr implements MemoryTrackable {
 
     /**
      * Ends the INSERT jobs whose statements will not record their final state, for example because the FE running a
-     * statement stopped being the leader in the middle of it. Each such job ends the way its transaction did.
+     * statement stopped being the leader in the middle of it, or because the explicit transaction of a job was aborted
+     * and its state dropped. Each such job ends the way its transaction did.
      */
     public void endResidualInsertJobs() {
         readLock();
@@ -480,24 +512,43 @@ public class LoadMgr implements MemoryTrackable {
             // The statement that runs a job on this FE records the final state itself, with the load statistics and
             // the tracking URL, possibly after the jobs were listed. A transaction is dropped long after it is
             // aborted, so a statement that has not recorded the final state when its transaction is gone never will.
-            if ((txnStatus != TransactionStatus.UNKNOWN && insertJob.hasRunningStatement()) || job.isCompleted()) {
+            if ((txnStatus != TransactionStatus.UNKNOWN && insertJob.hasRunningStatement()
+                    && !isAbandonedByExplicitTransaction(insertJob, txnStatus, txnMgr)) || job.isCompleted()) {
                 continue;
             }
 
-            try {
-                recordFinishedOrCancelledLoadJob(job.getId(), EtlJobType.INSERT, failMsg, "");
+            // A statement can end the job at the same time, for example a ROLLBACK whose explicit state the transaction
+            // timeout checker has just dropped. Only one of them records the final state.
+            if (tryRecordFinishedOrCancelledInsertJob(job.getId(), failMsg, "")) {
                 LOG.warn("end residual insert job: {}-{}, transaction {} {}, {}", job.getLabel(), job.getId(),
                         job.getTransactionId(), txnState == null ? "not found" : "is " + txnStatus,
                         failMsg.isEmpty() ? "finished" : failMsg);
-            } catch (StarRocksException e) {
-                LOG.warn("failed to end residual insert job: {}", job.getLabel(), e);
             }
         }
+    }
+
+    /**
+     * Whether no statement will end this job of an aborted explicit transaction. The COMMIT or ROLLBACK of an explicit
+     * transaction records the final state of the jobs of its succeeded statements through the transaction's explicit
+     * state, which the transaction timeout checker, a closing session or a failed COMMIT drops. The job keeps its
+     * coordinator after that. A job is marked only once its statement has returned: a statement that is still running
+     * records its own failure, with its error and tracking URL. Only an aborted transaction counts: a COMMIT can still
+     * be waiting for its transaction to become visible when the timeout checker drops the state, and it records the
+     * final state itself. A ROLLBACK that has aborted the transaction can still be recording the final state when the
+     * timeout checker drops the state; it accepts a job that this cleanup ended.
+     */
+    private static boolean isAbandonedByExplicitTransaction(InsertLoadJob job, TransactionStatus txnStatus,
+                                                            GlobalTransactionMgr txnMgr) {
+        return txnStatus == TransactionStatus.ABORTED && job.isOfExplicitTransaction()
+                && txnMgr.getExplicitTxnState(job.getTransactionId()) == null;
     }
 
     public void removeOldLoadJob() {
         // clean expired load job
         long currentTimeMs = System.currentTimeMillis();
+        int numFailed = 0;
+        LoadJob firstFailedJob = null;
+        Exception firstFailure = null;
 
         writeLock();
         try {
@@ -517,8 +568,16 @@ public class LoadMgr implements MemoryTrackable {
                 }
                 if (isJobExpired(job, currentTimeMs)) {
                     // remove expired job
-                    LOG.info("remove expired job: {}", job.getLabel());
-                    unprotectedRemoveJobReleatedMeta(job);
+                    LOG.debug("remove expired job: {}", job.getLabel());
+                    try {
+                        unprotectedRemoveJobRelatedMeta(job);
+                    } catch (Exception e) {
+                        // One job that cannot be removed must not end the round for the ones after it.
+                        if (numFailed++ == 0) {
+                            firstFailedJob = job;
+                            firstFailure = e;
+                        }
+                    }
                 } else {
                     jobs.add(job);
                 }
@@ -545,7 +604,16 @@ public class LoadMgr implements MemoryTrackable {
                         removedUnsynced++;
                     }
                     LOG.debug("remove redundant job: {}", job.getLabel());
-                    unprotectedRemoveJobReleatedMeta(job);
+                    try {
+                        unprotectedRemoveJobRelatedMeta(job);
+                    } catch (Exception e) {
+                        if (numFailed++ == 0) {
+                            firstFailedJob = job;
+                            firstFailure = e;
+                        }
+                    }
+                    // A job whose removal failed has left idToLoadJob as well, so it counts as removed. Counting
+                    // only the successes would remove one more job for every failure.
                     removed++;
                 }
                 if (removedUnsynced > 0) {
@@ -556,6 +624,18 @@ public class LoadMgr implements MemoryTrackable {
             }
         } finally {
             writeUnlock();
+        }
+
+        if (numFailed > 0) {
+            // One line per round however many failed, so a failure that repeats cannot flood the log.
+            LOG.warn("failed to remove {} old load job(s), the first one is {}-{}. What is left of them stays in " +
+                            "memory until this FE restarts.",
+                    numFailed, firstFailedJob.getLabel(), firstFailedJob.getId(), firstFailure);
+            // The checkpoint worker runs this on a throwaway copy of the jobs: the serving LoadMgr still holds them
+            // and reports its own failures.
+            if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.increase((long) numFailed);
+            }
         }
     }
 
@@ -575,7 +655,7 @@ public class LoadMgr implements MemoryTrackable {
             // Remove each job
             for (LoadJob job : jobsToRemove) {
                 LOG.info("remove load job {} of database {}", job.getLabel(), dbId);
-                unprotectedRemoveJobReleatedMeta(job);
+                unprotectedRemoveJobRelatedMeta(job);
             }
         } finally {
             writeUnlock();
@@ -891,15 +971,11 @@ public class LoadMgr implements MemoryTrackable {
     public void loadLoadJobsV2JsonFormat(SRMetaBlockReader reader)
             throws IOException, SRMetaBlockException, SRMetaBlockEOFException {
         long now = System.currentTimeMillis();
-        reader.readCollection(LoadJob.class, loadJob -> {
-            // discard expired job right away
-            if (isJobExpired(loadJob, now)) {
-                LOG.info("discard expired job: {}", loadJob);
-                return;
-            }
-
-            putLoadJob(loadJob);
-        });
+        // Adding a job copies its label's list, so the jobs of each label are collected first, in image order, and go
+        // into the list together.
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs = new HashMap<>();
+        reader.readCollection(LoadJob.class, job -> collectImageLoadJob(job, now, dbIdToLabelToImageJobs));
+        putImageLoadJobs(dbIdToLabelToImageJobs);
     }
 
     public Map<Long, WarehouseLoadStatusInfo> getWarehouseLoadInfo() {
@@ -911,18 +987,15 @@ public class LoadMgr implements MemoryTrackable {
         }
     }
 
-    private void putLoadJob(LoadJob loadJob) {
-        idToLoadJob.put(loadJob.getId(), loadJob);
-        Map<String, List<LoadJob>> map =
-                dbIdToLabelToLoadJobs.computeIfAbsent(loadJob.getDbId(), k -> Maps.newConcurrentMap());
-
-        List<LoadJob> jobs = map.computeIfAbsent(loadJob.getLabel(), k -> Lists.newArrayList());
-        jobs.add(loadJob);
-        // The callback of load job which is replayed by image need to be registered in callback factory.
-        // The commit and visible txn will callback the unfinished load job.
-        // Otherwise, the load job always does not be completed while the txn is visible.
-        if (!loadJob.isCompleted()) {
-            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(loadJob);
+    private void putLoadJobs(long dbId, String label, List<LoadJob> loadJobs) {
+        addLoadJobs(dbId, label, loadJobs);
+        for (LoadJob loadJob : loadJobs) {
+            // The callback of load job which is replayed by image need to be registered in callback factory.
+            // The commit and visible txn will callback the unfinished load job.
+            // Otherwise, the load job always does not be completed while the txn is visible.
+            if (!loadJob.isCompleted()) {
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(loadJob);
+            }
         }
     }
 
@@ -961,5 +1034,48 @@ public class LoadMgr implements MemoryTrackable {
             readUnlock();
         }
         return result;
+    }
+
+    private void putImageLoadJobs(Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs) {
+        dbIdToLabelToImageJobs.forEach((dbId, labelToJobs) -> labelToJobs.forEach(
+                (label, jobs) -> putLoadJobs(dbId, label, jobs)));
+    }
+
+    private void collectImageLoadJob(LoadJob loadJob, long now,
+                                     Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs) {
+        if (isJobExpired(loadJob, now)) {
+            LOG.info("discard expired job: {}", loadJob);
+            return;
+        }
+        dbIdToLabelToImageJobs.computeIfAbsent(loadJob.getDbId(), k -> new HashMap<>())
+                .computeIfAbsent(loadJob.getLabel(), k -> new ArrayList<>()).add(loadJob);
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.LOAD_MGR)) {
+            writer.writeManager(LoadMgrPB.getDefaultInstance());
+            for (LoadJob job : idToLoadJob.values()) {
+                if (needSave(job)) {
+                    writer.writeEntry(job.toProto());
+                }
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.LOAD_MGR, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        reader.readManager(LoadMgrPB.parser());
+        long now = System.currentTimeMillis();
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs = new HashMap<>();
+        try {
+            reader.readEntries(LoadJobPB.parser(),
+                    pb -> collectImageLoadJob(LoadJob.fromProto(pb), now, dbIdToLabelToImageJobs));
+            putImageLoadJobs(dbIdToLabelToImageJobs);
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid LOAD_MGR entry", e);
+        }
     }
 }

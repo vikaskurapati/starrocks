@@ -26,6 +26,7 @@
 #include "common/object_pool.h"
 #include "exprs/dispatch.h"
 #include "gutil/casts.h"
+#include "types/json_value.h"
 #include "types/logical_type.h"
 #include "types/percentile_value.h"
 #include "types/type_descriptor.h"
@@ -160,7 +161,9 @@ public:
 
         ASSIGN_OR_RETURN(auto rhs, _children[1]->evaluate_checked(context, ptr));
         if (ColumnHelper::count_nulls(rhs) == rhs->size()) {
-            return lhs;
+            // lhs may be a column of the input chunk. Callers wrap the result in a NullableColumn or filter it in
+            // place, so returning lhs itself would let them change that column through the result as well.
+            return lhs->clone();
         }
 
         Columns list = {lhs, rhs};
@@ -172,6 +175,15 @@ public:
     }
 
 private:
+    static bool _equals(const RunTimeCppType<Type>& lhs, const RunTimeCppType<Type>& rhs) {
+        if constexpr (Type == TYPE_JSON) {
+            // the viewer returns pointers
+            return *lhs == *rhs;
+        } else {
+            return lhs == rhs;
+        }
+    }
+
     ColumnPtr _evaluate_general(const Columns& columns) {
         ColumnViewer<Type> lhs_viewer(columns[0]);
         ColumnViewer<Type> rhs_viewer(columns[1]);
@@ -184,7 +196,7 @@ private:
                 continue;
             }
 
-            if (!rhs_viewer.is_null(row) && (rhs_viewer.value(row) == lhs_viewer.value(row))) {
+            if (!rhs_viewer.is_null(row) && _equals(lhs_viewer.value(row), rhs_viewer.value(row))) {
                 result.append_null();
                 continue;
             }
@@ -251,14 +263,16 @@ public:
         auto lhs_nulls = ColumnHelper::count_nulls(lhs);
         auto rhs_nulls = ColumnHelper::count_nulls(rhs);
 
+        constexpr bool enable_simd_selector = can_use_simd_selector<Type>;
+
         // optimization for 3 columns all not null.
         if (bhs_nulls == 0 && lhs_nulls == 0 && rhs_nulls == 0) {
-            // only arithmetic type could use SIMD optimization
+            // only arithmetic type (and DATE/DATETIME on AVX2/NEON) could use SIMD optimization
             if constexpr (lt_is_row_wise_append<Type>) {
                 return _evaluate_complex<false>(list);
-            } else if (bhs->is_constant() || !isArithmeticLT<Type>) {
+            } else if (bhs->is_constant() || !enable_simd_selector) {
                 return _evaluate_general<false>(list);
-            } else if constexpr (isArithmeticLT<Type>) {
+            } else if constexpr (enable_simd_selector) {
                 return dispatch_nonull_template<SelectIfOP, Type>(lhs, rhs, bhs, type());
             } else {
                 __builtin_unreachable();
@@ -266,7 +280,7 @@ public:
         } else {
             if constexpr (lt_is_row_wise_append<Type>) {
                 return _evaluate_complex<true>(list);
-            } else if constexpr (isArithmeticLT<Type>) {
+            } else if constexpr (enable_simd_selector) {
                 // SIMD branch
                 size_t num_rows = list[0]->size();
                 // get null data
@@ -276,7 +290,6 @@ public:
                 auto lds = get_data_column(num_rows, lhs);
                 auto rds = get_data_column(num_rows, rhs);
                 // call select if
-                auto selector = bhs->only_null() ? UInt8Column::create(num_rows) : bhs;
                 auto select_data = dispatch_nonull_template<SelectIfOP, Type>(lds, rds, bhs, type());
                 auto select_null = dispatch_nonull_template<SelectIfOP, TYPE_BOOLEAN>(lns, rns, bhs, TYPE_BOOLEAN_DESC);
                 auto res = NullableColumn::create(select_data, ColumnHelper::as_column<NullColumn>(select_null));
@@ -505,6 +518,7 @@ private:
     CASE_TYPE(TYPE_DOUBLE, CLASS);     \
     CASE_TYPE(TYPE_CHAR, CLASS);       \
     CASE_TYPE(TYPE_VARCHAR, CLASS);    \
+    CASE_TYPE(TYPE_VARBINARY, CLASS);  \
     CASE_TYPE(TYPE_TIME, CLASS);       \
     CASE_TYPE(TYPE_DATE, CLASS);       \
     CASE_TYPE(TYPE_DATETIME, CLASS);   \

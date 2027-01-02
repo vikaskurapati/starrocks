@@ -23,13 +23,17 @@
 #include <arm_neon.h>
 #endif
 
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 #include "base/simd/simd.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "exprs/agg/approx_top_k.h"
+#include "exprs/agg/helpers/null_mask.h"
 #include "exprs/agg/maxmin.h"
 #include "exprs/function_context.h"
 #include "exprs/function_helper.h"
@@ -114,6 +118,11 @@ template <typename NestedAggregateFunctionPtr, typename State, bool IsWindowFunc
 class NullableAggregateFunctionBase : public AggregateFunctionStateHelper<State> {
     using NestedState = typename State::NestedState;
     static constexpr bool is_result_always_nullable = !std::is_same_v<AggNullPred, AggNonNullPred<NestedState>>;
+    // A function that keeps NULL rows merges a NULL intermediate as a NULL value. So the state of a group that no
+    // row reached (only the _if combinator makes one) is serialized and finalized as the empty nested state it
+    // holds, not as NULL, which would add a NULL value on merge.
+    static constexpr bool empty_group_as_nested_state =
+            !IgnoreNull && !IsWindowFunc && !IsNeverNullFunctionState<NestedState>;
 
 public:
     bool is_exception_safe() const override { return nested_function->is_exception_safe(); }
@@ -136,6 +145,45 @@ public:
 
     // only nullable aggregate can support nullable immediate input.
     bool support_nullable_immediate_input() const override { return true; }
+
+    // A nested state that never turns NULL (approx_top_k, the array_agg window states) is handed the NULL rows too.
+    bool skips_rows_with_null_first_argument() const override {
+        return IgnoreNull && !IsNeverNullFunctionState<NestedState>;
+    }
+
+    // A wrapper that skips NULL rows turns a row whose first argument is NULL into a NULL intermediate without
+    // serializing it. One that keeps them gives a skipped row the intermediate of an empty group.
+    void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                 NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
+        if constexpr (empty_group_as_nested_state) {
+            const Filter& skipped_rows = skipped->get_data();
+            if (SIMD::count_nonzero(skipped_rows) == 0) {
+                this->convert_to_serialize_format(ctx, src, chunk_size, dst);
+                return;
+            }
+            // Serialize every row, then pick each row's own intermediate or the empty one (appended after them).
+            MutableColumnPtr row_states = dst->clone_empty();
+            this->convert_to_serialize_format(ctx, src, chunk_size, row_states);
+            DCHECK_EQ(chunk_size, row_states->size());
+            alignas(State) uint8_t empty_state[sizeof(State)];
+            this->create(ctx, empty_state);
+            DeferOp destroy_empty_state([&]() { this->destroy(ctx, empty_state); });
+            this->serialize_to_column(ctx, empty_state, row_states.get());
+            std::vector<uint32_t> indexes(chunk_size);
+            for (size_t i = 0; i < chunk_size; ++i) {
+                indexes[i] = skipped_rows[i] ? static_cast<uint32_t>(chunk_size) : static_cast<uint32_t>(i);
+            }
+            dst->append_selective(*row_states, indexes.data(), 0, static_cast<uint32_t>(chunk_size));
+            return;
+        }
+        if (!skips_rows_with_null_first_argument() || !dst->is_nullable()) {
+            AggregateFunction::convert_to_serialize_format_selectively(ctx, src, chunk_size, std::move(skipped), dst);
+            return;
+        }
+        Columns args = src;
+        args[0] = agg_helpers::add_nulls(chunk_size, src[0].get(), std::move(skipped));
+        this->convert_to_serialize_format(ctx, args, chunk_size, dst);
+    }
 
     // Delegate to the wrapped function: it is the nested aggregate (e.g. bitmap_union_count) that declares
     // whether it ever emits a NULL, not this generic nullable wrapper.
@@ -177,7 +225,7 @@ public:
 
         DCHECK(to->is_nullable());
         auto* nullable_column = down_cast<NullableColumn*>(to);
-        if (LIKELY(!this->data(state).is_null)) {
+        if (LIKELY(!this->data(state).is_null) || empty_group_as_nested_state) {
             nested_function->serialize_to_column(ctx, this->data(state).nested_state(),
                                                  nullable_column->data_column_raw_ptr());
             nullable_column->null_column_data().push_back(0);
@@ -187,7 +235,8 @@ public:
     }
 
     void finalize_to_column(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const override {
-        if (LIKELY(!this->data(state).is_null && !null_pred(this->data(state).nested_state_with_type()))) {
+        if (LIKELY((!this->data(state).is_null || empty_group_as_nested_state) &&
+                   !null_pred(this->data(state).nested_state_with_type()))) {
             if (to->is_nullable()) {
                 auto* nullable_column = down_cast<NullableColumn*>(to);
                 nested_function->finalize_to_column(ctx, this->data(state).nested_state(),
@@ -375,14 +424,14 @@ public:
             const auto* column = down_cast<const NullableColumn*>(columns[0]);
             const Column* data_column = &column->data_column_ref();
             const uint8_t* f_data = column->immutable_null_column_data().data();
+            const auto update_row = _nested_row_updater(ctx, &data_column);
             int offset = 0;
 
             // all not null
             if (!columns[0]->has_null()) {
                 for (size_t i = 0; i < chunk_size; i++) {
                     this->data(states[i] + state_offset).is_null = false;
-                    this->nested_function->update(ctx, &data_column,
-                                                  this->data(states[i] + state_offset).mutable_nest_state(), i);
+                    update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                 }
                 return;
             }
@@ -407,17 +456,14 @@ public:
                 } else if (notnull_mask == 0xffff'ffff) { // all not null
                     for (size_t i = offset; i < offset + batch_nums; i++) {
                         this->data(states[i] + state_offset).is_null = false;
-                        this->nested_function->update(ctx, &data_column,
-                                                      this->data(states[i] + state_offset).mutable_nest_state(), i);
+                        update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                     }
                 } else {
                     phmap::priv::BitMask<uint32_t, 32> bitmask(notnull_mask);
                     for (auto idx : bitmask) {
                         const size_t index = offset + idx;
                         this->data(states[index] + state_offset).is_null = false;
-                        this->nested_function->update(ctx, &data_column,
-                                                      this->data(states[index] + state_offset).mutable_nest_state(),
-                                                      index);
+                        update_row(this->data(states[index] + state_offset).mutable_nest_state(), index);
                     }
 
                     if constexpr (!IgnoreNull) {
@@ -450,17 +496,14 @@ public:
                 } else if (notnull_nibble_mask == 0xffff'ffff'ffff'ffffull) { // All is not null.
                     for (size_t i = offset; i < offset + batch_nums; i++) {
                         this->data(states[i] + state_offset).is_null = false;
-                        this->nested_function->update(ctx, &data_column,
-                                                      this->data(states[i] + state_offset).mutable_nest_state(), i);
+                        update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                     }
                 } else { // Some is null.
                     notnull_nibble_mask &= 0x8888'8888'8888'8888ull;
                     for (; notnull_nibble_mask > 0; notnull_nibble_mask &= notnull_nibble_mask - 1) {
                         const size_t index = offset + (__builtin_ctzll(notnull_nibble_mask) >> 2);
                         this->data(states[index] + state_offset).is_null = false;
-                        this->nested_function->update(ctx, &data_column,
-                                                      this->data(states[index] + state_offset).mutable_nest_state(),
-                                                      index);
+                        update_row(this->data(states[index] + state_offset).mutable_nest_state(), index);
                     }
                     if constexpr (!IgnoreNull) {
                         for (size_t i = offset; i < offset + batch_nums; i++) {
@@ -478,18 +521,17 @@ public:
             for (size_t i = offset; i < chunk_size; ++i) {
                 if (f_data[i] == 0) {
                     this->data(states[i] + state_offset).is_null = false;
-                    this->nested_function->update(ctx, &data_column,
-                                                  this->data(states[i] + state_offset).mutable_nest_state(), i);
+                    update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                 } else if constexpr (!IgnoreNull) {
                     this->data(states[i] + state_offset).is_null = false;
                     this->nested_function->process_null(ctx, this->data(states[i] + state_offset).mutable_nest_state());
                 }
             }
         } else {
+            const auto update_row = _nested_row_updater(ctx, columns);
             for (size_t i = 0; i < chunk_size; ++i) {
                 this->data(states[i] + state_offset).is_null = false;
-                this->nested_function->update(ctx, columns, this->data(states[i] + state_offset).mutable_nest_state(),
-                                              i);
+                update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
             }
         }
     }
@@ -502,6 +544,7 @@ public:
             const auto* column = down_cast<const NullableColumn*>(columns[0]);
             const Column* data_column = &column->data_column_ref();
             const uint8_t* f_data = column->immutable_null_column_data().data();
+            const auto update_row = _nested_row_updater(ctx, &data_column);
             // The sparse/dense decision is probed once per chunk and the walk
             // below is instantiated separately for each side: a runtime branch
             // inside the per-window iteration degrades the codegen of the
@@ -542,9 +585,7 @@ public:
                         if constexpr (!IgnoreNull) {
                             this->data(states[i] + state_offset).is_null = false;
                             if (kind == NullBatchKind::kAllNotNull) {
-                                this->nested_function->update(ctx, &data_column,
-                                                              this->data(states[i] + state_offset).mutable_nest_state(),
-                                                              i);
+                                update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                                 return;
                             }
                             if (kind == NullBatchKind::kAllNull) {
@@ -553,9 +594,7 @@ public:
                                 return;
                             }
                             if (!f_data[i]) {
-                                this->nested_function->update(ctx, &data_column,
-                                                              this->data(states[i] + state_offset).mutable_nest_state(),
-                                                              i);
+                                update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                             } else {
                                 this->nested_function->process_null(
                                         ctx, this->data(states[i] + state_offset).mutable_nest_state());
@@ -566,9 +605,7 @@ public:
                             }
                             if (kind == NullBatchKind::kAllNotNull || !f_data[i]) {
                                 this->data(states[i] + state_offset).is_null = false;
-                                this->nested_function->update(ctx, &data_column,
-                                                              this->data(states[i] + state_offset).mutable_nest_state(),
-                                                              i);
+                                update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
                             }
                         }
                     });
@@ -624,10 +661,10 @@ public:
                 walk(std::false_type{});
             }
         } else {
+            const auto update_row = _nested_row_updater(ctx, columns);
             agg_selective::for_each_selected(selection, chunk_size, [&](size_t i) {
                 this->data(states[i] + state_offset).is_null = false;
-                this->nested_function->update(ctx, columns, this->data(states[i] + state_offset).mutable_nest_state(),
-                                              i);
+                update_row(this->data(states[i] + state_offset).mutable_nest_state(), i);
             });
         }
     }
@@ -649,6 +686,7 @@ public:
             }
 
             const uint8_t* f_data = column->immutable_null_column_data().data();
+            const auto update_row = _nested_row_updater(ctx, &data_column);
             int offset = 0;
 #ifdef __AVX2__
             // !important: filter must be an uint8_t container
@@ -668,13 +706,12 @@ public:
                 } else if (notnull_mask == 0xffff'ffff) { // all not null
                     this->data(state).is_null = false;
                     for (size_t i = offset; i < offset + batch_nums; i++) {
-                        this->nested_function->update(ctx, &data_column, this->data(state).mutable_nest_state(), i);
+                        update_row(this->data(state).mutable_nest_state(), i);
                     }
                 } else {
                     phmap::priv::BitMask<uint32_t, 32> bitmask(notnull_mask);
                     for (auto idx : bitmask) {
-                        this->nested_function->update(ctx, &data_column, this->data(state).mutable_nest_state(),
-                                                      offset + idx);
+                        update_row(this->data(state).mutable_nest_state(), offset + idx);
                         this->data(state).is_null = false;
                     }
 
@@ -706,15 +743,14 @@ public:
                 } else if (notnull_nibble_mask == 0xffff'ffff'ffff'ffffull) { // All is not null.
                     this->data(state).is_null = false;
                     for (size_t i = offset; i < offset + batch_nums; i++) {
-                        this->nested_function->update(ctx, &data_column, this->data(state).mutable_nest_state(), i);
+                        update_row(this->data(state).mutable_nest_state(), i);
                     }
                 } else { // Some is null.
                     notnull_nibble_mask &= 0x8888'8888'8888'8888ull;
                     for (; notnull_nibble_mask > 0; notnull_nibble_mask &= notnull_nibble_mask - 1) {
                         this->data(state).is_null = false;
                         uint32_t index = __builtin_ctzll(notnull_nibble_mask) >> 2;
-                        this->nested_function->update(ctx, &data_column, this->data(state).mutable_nest_state(),
-                                                      offset + index);
+                        update_row(this->data(state).mutable_nest_state(), offset + index);
                     }
                     if constexpr (!IgnoreNull) {
                         for (size_t i = offset; i < offset + batch_nums; i++) {
@@ -731,7 +767,7 @@ public:
 
             for (size_t i = offset; i < chunk_size; ++i) {
                 if (f_data[i] == 0) {
-                    this->nested_function->update(ctx, &data_column, this->data(state).mutable_nest_state(), i);
+                    update_row(this->data(state).mutable_nest_state(), i);
                     this->data(state).is_null = false;
                 } else if constexpr (!IgnoreNull) {
                     this->data(state).is_null = false;
@@ -956,6 +992,26 @@ public:
         };
         ColumnHelper::call_nullable_func(column, std::move(fast_call_path), std::move(slow_call_path));
     }
+
+private:
+    using NestedFunction = std::remove_cvref_t<decltype(*std::declval<NestedAggregateFunctionPtr>())>;
+
+    // Returns update_row(nested_state, row), which folds that row of column into the nested state. When the nested
+    // function is held by its own type and folds one value per row (UnaryAggregateFunctionBatchHelper), the column is
+    // unwrapped here once per batch and update_value() is called directly; its update() would unwrap it on every row.
+    auto _nested_row_updater(FunctionContext* ctx, const Column** column) const {
+        if constexpr (requires { NestedFunction::unary_input_type; }) {
+            DCHECK(!column[0]->is_constant());
+            return [this, ctx, column, datas = GetContainer<NestedFunction::unary_input_type>::get_data(column[0])](
+                           AggDataPtr nested_state, size_t row) {
+                this->nested_function->update_value(ctx, column, nested_state, datas[row]);
+            };
+        } else {
+            return [this, ctx, column](AggDataPtr nested_state, size_t row) {
+                this->nested_function->update(ctx, column, nested_state, row);
+            };
+        }
+    }
 };
 
 template <typename State,
@@ -996,6 +1052,19 @@ public:
 
     void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
                       AggDataPtr* states) const override {
+        if constexpr (IsVariadicBatchUpdateState<typename State::NestedState>) {
+            const Column* data_columns[ctx->get_num_args()];
+            if (chunk_size > 0 && unwrap_columns_without_null(ctx, columns, data_columns)) {
+                for (size_t i = 0; i < chunk_size; ++i) {
+                    this->data(states[i] + state_offset).is_null = false;
+                }
+                AggDataPtr first_state = states[0] + state_offset;
+                size_t nested_offset = this->data(first_state).mutable_nest_state() - first_state;
+                this->nested_function->update_batch(ctx, chunk_size, state_offset + nested_offset, data_columns,
+                                                    states);
+                return;
+            }
+        }
         for (size_t i = 0; i < chunk_size; ++i) {
             update(ctx, columns, states[i] + state_offset, i);
         }
@@ -1069,6 +1138,19 @@ public:
 
     void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
                                    AggDataPtr __restrict state) const override {
+        if constexpr (IsVariadicBatchUpdateState<typename State::NestedState>) {
+            const Column* data_columns[ctx->get_num_args()];
+            if (chunk_size > 0 && unwrap_columns_without_null(ctx, columns, data_columns)) {
+                this->data(state).is_null = false;
+                this->nested_function->update_batch_single_state(ctx, chunk_size, data_columns,
+                                                                 this->data(state).mutable_nest_state());
+                return;
+            }
+            if (chunk_size >= kMinRowsToSkipNull) {
+                update_batch_single_state_skipping_null(ctx, chunk_size, columns, state);
+                return;
+            }
+        }
         for (size_t i = 0; i < chunk_size; ++i) {
             update(ctx, columns, state, i);
         }
@@ -1084,6 +1166,14 @@ public:
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
+        // For the case that input is non-nullable but output is nullable, the serialized output type
+        // is non-nullable, because only the state of input needs to be serialized.
+        if (!dst->is_nullable()) {
+            DCHECK(std::none_of(src.begin(), src.end(), [](const auto& column) { return column->is_nullable(); }));
+            this->nested_function->convert_to_serialize_format(ctx, src, chunk_size, dst);
+            return;
+        }
+
         auto* dst_nullable_column = down_cast<NullableColumn*>(dst.get());
 
         // dst's null_column, initial with false.
@@ -1156,6 +1246,62 @@ public:
         }
         this->data(state).is_null = false;
         this->nested_function->retract(ctx, data_columns, this->data(state).mutable_nest_state(), row_num);
+    }
+
+private:
+    // Returns false if some row has a NULL argument; otherwise fills data_columns with what update() passes on.
+    static bool unwrap_columns_without_null(FunctionContext* ctx, const Column** columns, const Column** data_columns) {
+        for (size_t i = 0; i < ctx->get_num_args(); i++) {
+            if (columns[i]->only_null() || columns[i]->has_null()) {
+                return false;
+            }
+            data_columns[i] = columns[i]->is_nullable()
+                                      ? &down_cast<const NullableColumn*>(columns[i])->data_column_ref()
+                                      : columns[i];
+        }
+        return true;
+    }
+
+    // Below this, allocating the compacted columns costs more than the per-row updates save.
+    static constexpr size_t kMinRowsToSkipNull = 64;
+
+    void update_batch_single_state_skipping_null(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                                 AggDataPtr __restrict state) const {
+        const size_t num_args = ctx->get_num_args();
+        Filter keep(chunk_size, 1);
+        for (size_t i = 0; i < num_args; i++) {
+            if (columns[i]->only_null()) {
+                return;
+            }
+            if (columns[i]->is_nullable()) {
+                const auto null_data = down_cast<const NullableColumn*>(columns[i])->immutable_null_column_data();
+                for (size_t row = 0; row < chunk_size; ++row) {
+                    keep[row] &= !null_data[row];
+                }
+            }
+        }
+        const size_t num_rows = SIMD::count_nonzero(keep);
+        if (num_rows == 0) {
+            return;
+        }
+
+        const Column* data_columns[num_args];
+        std::vector<MutableColumnPtr> compacted_columns(num_args);
+        for (size_t i = 0; i < num_args; i++) {
+            if (columns[i]->is_constant()) {
+                data_columns[i] = columns[i];
+                continue;
+            }
+            const Column& data_column = columns[i]->is_nullable()
+                                                ? down_cast<const NullableColumn*>(columns[i])->data_column_ref()
+                                                : *columns[i];
+            compacted_columns[i] = data_column.clone();
+            compacted_columns[i]->filter(keep, chunk_size);
+            data_columns[i] = compacted_columns[i].get();
+        }
+        this->data(state).is_null = false;
+        this->nested_function->update_batch_single_state(ctx, num_rows, data_columns,
+                                                         this->data(state).mutable_nest_state());
     }
 };
 

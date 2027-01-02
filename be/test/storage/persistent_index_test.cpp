@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 #include "base/coding.h"
@@ -42,6 +43,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
 #include "storage/update_manager.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -52,11 +54,53 @@ struct PersistentIndexTestParam {
 
 class PersistentIndexTest : public testing::TestWithParam<PersistentIndexTestParam> {
 public:
-    virtual ~PersistentIndexTest() {}
+    ~PersistentIndexTest() override {
+        config::enable_parallel_get_and_bf = _enable_parallel_get_and_bf;
+        config::enable_pindex_compression = _enable_pindex_compression;
+        config::enable_pindex_filter = _enable_pindex_filter;
+        config::enable_pindex_minor_compaction = _enable_pindex_minor_compaction;
+        config::enable_pindex_read_by_page = _enable_pindex_read_by_page;
+        config::l0_l1_merge_ratio = _l0_l1_merge_ratio;
+        config::l0_max_file_size = _l0_max_file_size;
+        config::l0_max_mem_usage = _l0_max_mem_usage;
+        config::l0_min_mem_usage = _l0_min_mem_usage;
+        config::l0_snapshot_size = _l0_snapshot_size;
+        config::max_allow_pindex_l2_num = _max_allow_pindex_l2_num;
+        config::max_tmp_l1_num = _max_tmp_l1_num;
+        config::pindex_major_compaction_limit_per_disk = _pindex_major_compaction_limit_per_disk;
+        config::pindex_major_compaction_schedule_interval_seconds = _pindex_major_compaction_schedule_interval_seconds;
+        config::skip_pindex_l1_l2_check_in_insert = _skip_pindex_l1_l2_check_in_insert;
+        write_pindex_bf = _write_pindex_bf;
+    }
+
     void SetUp() override {
         config::enable_pindex_compression = GetParam().enable_pindex_compression;
         config::enable_pindex_read_by_page = GetParam().enable_pindex_read_by_page;
     }
+
+private:
+    // Snapshot before SetUp, including settings overridden only by individual cases.
+    const decltype(config::enable_parallel_get_and_bf) _enable_parallel_get_and_bf = config::enable_parallel_get_and_bf;
+    const decltype(config::enable_pindex_compression) _enable_pindex_compression = config::enable_pindex_compression;
+    const decltype(config::enable_pindex_filter) _enable_pindex_filter = config::enable_pindex_filter;
+    const decltype(config::enable_pindex_minor_compaction) _enable_pindex_minor_compaction =
+            config::enable_pindex_minor_compaction;
+    const decltype(config::enable_pindex_read_by_page) _enable_pindex_read_by_page = config::enable_pindex_read_by_page;
+    const decltype(config::l0_l1_merge_ratio) _l0_l1_merge_ratio = config::l0_l1_merge_ratio;
+    const decltype(config::l0_max_file_size) _l0_max_file_size = config::l0_max_file_size;
+    const decltype(config::l0_max_mem_usage) _l0_max_mem_usage = config::l0_max_mem_usage;
+    const decltype(config::l0_min_mem_usage) _l0_min_mem_usage = config::l0_min_mem_usage;
+    const decltype(config::l0_snapshot_size) _l0_snapshot_size = config::l0_snapshot_size;
+    const decltype(config::max_allow_pindex_l2_num) _max_allow_pindex_l2_num = config::max_allow_pindex_l2_num;
+    const decltype(config::max_tmp_l1_num) _max_tmp_l1_num = config::max_tmp_l1_num;
+    const decltype(config::pindex_major_compaction_limit_per_disk) _pindex_major_compaction_limit_per_disk =
+            config::pindex_major_compaction_limit_per_disk;
+    const decltype(config::pindex_major_compaction_schedule_interval_seconds)
+            _pindex_major_compaction_schedule_interval_seconds =
+                    config::pindex_major_compaction_schedule_interval_seconds;
+    const decltype(config::skip_pindex_l1_l2_check_in_insert) _skip_pindex_l1_l2_check_in_insert =
+            config::skip_pindex_l1_l2_check_in_insert;
+    const decltype(write_pindex_bf) _write_pindex_bf = write_pindex_bf;
 };
 
 TEST_P(PersistentIndexTest, test_fixlen_mutable_index) {
@@ -1074,8 +1118,14 @@ TEST_P(PersistentIndexTest, test_l0_min_memory_usage) {
 
     auto manager = StorageEngine::instance()->update_manager();
     // set memory tracker limit
-    manager->mem_tracker()->set_limit(1);
-    manager->mem_tracker()->consume(2);
+    auto* tracker = manager->mem_tracker();
+    const auto saved_limit = tracker->limit();
+    tracker->set_limit(1);
+    tracker->consume(2);
+    DeferOp restore_memory([&] {
+        tracker->release(2);
+        tracker->set_limit(saved_limit);
+    });
 
     EditVersion version(0, 0);
     index_meta.set_key_size(0);
@@ -1110,7 +1160,6 @@ TEST_P(PersistentIndexTest, test_l0_min_memory_usage) {
     }
     config::l0_min_mem_usage = old_l0_min_mem_usage;
     config::l0_max_mem_usage = old_l0_max_mem_usage;
-    manager->mem_tracker()->set_limit(-1);
     write_pindex_bf = true;
 
     ASSERT_TRUE(fs::remove_all(kPersistentIndexDir).ok());
@@ -1822,23 +1871,22 @@ TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash, bool varch
     TColumn k1;
     k1.column_name = "pk";
     k1.__set_is_key(true);
-    TColumnType ctype;
-    size_t len = varchar_key ? 128 : 8;
-    ctype.__set_type(varchar_key ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT);
-    ctype.__set_len(len);
-    k1.__set_column_type(ctype);
+    int32_t len = varchar_key ? 128 : 8;
+    auto key_type = varchar_key ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT;
+    k1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(key_type, len));
+    k1.__set_index_len(0);
     request.tablet_schema.columns.push_back(k1);
 
     TColumn k2;
     k2.column_name = "v1";
     k2.__set_is_key(false);
-    k2.column_type.type = TPrimitiveType::SMALLINT;
+    k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
     request.tablet_schema.columns.push_back(k2);
 
     TColumn k3;
     k3.column_name = "v2";
     k3.__set_is_key(false);
-    k3.column_type.type = TPrimitiveType::INT;
+    k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     request.tablet_schema.columns.push_back(k3);
     auto st = StorageEngine::instance()->create_tablet(request);
     CHECK(st.ok()) << st.to_string();
@@ -2022,37 +2070,41 @@ void build_persistent_index_from_tablet(size_t N) {
 TEST_P(PersistentIndexTest, test_build_from_tablet_snapshot) {
     auto manager = StorageEngine::instance()->update_manager();
     config::l0_max_mem_usage = 104857600;
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // dump snapshot
     build_persistent_index_from_tablet(1000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_build_from_tablet_wal) {
     auto manager = StorageEngine::instance()->update_manager();
     config::l0_max_mem_usage = 104857600;
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // write wal
     build_persistent_index_from_tablet(250000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_build_from_tablet_flush) {
     auto manager = StorageEngine::instance()->update_manager();
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // flush l1
     config::l0_max_mem_usage = 100000;
     build_persistent_index_from_tablet(100000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_build_from_tablet_flush_advance) {
     auto manager = StorageEngine::instance()->update_manager();
+    const auto saved_limit = manager->mem_tracker()->limit();
+    DeferOp restore_limit([&] { manager->mem_tracker()->set_limit(saved_limit); });
     manager->mem_tracker()->set_limit(-1);
     // flush one tmp l1
     config::l0_max_mem_usage = 50000;
     build_persistent_index_from_tablet(100000);
-    config::l0_max_mem_usage = 104857600;
 }
 
 TEST_P(PersistentIndexTest, test_load_from_tablet_mem_error) {
@@ -3667,7 +3719,15 @@ TEST_P(PersistentIndexTest, pindex_compaction_stop_is_idempotent) {
 }
 
 TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
-    int64_t old_config = config::max_allow_pindex_l2_num;
+    const auto old_limit = config::max_allow_pindex_l2_num;
+    const auto old_memory = config::l0_max_mem_usage;
+    const auto old_minor = config::enable_pindex_minor_compaction;
+    DeferOp restore_config([&] {
+        config::max_allow_pindex_l2_num = old_limit;
+        config::l0_max_mem_usage = old_memory;
+        config::enable_pindex_minor_compaction = old_minor;
+    });
+    config::enable_pindex_minor_compaction = true;
     config::max_allow_pindex_l2_num = 100;
     config::l0_max_mem_usage = 100 * 1024; // 100KB
     FileSystem* fs = FileSystem::Default();
@@ -3678,12 +3738,11 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
 
     using Key = std::string;
     PersistentIndexMetaPB index_meta;
-    // total size
-    const int N = 100000;
-    // upsert size
-    const int M = 1000;
-    // K means each step size
-    const int K = N / M;
+    constexpr int N = 100000;
+    constexpr int kUpdated = 98000;
+    // Set STARROCKS_L2_RELOAD_STRESS=1 to reload after each of the original 198 batches.
+    const char* stress = std::getenv("STARROCKS_L2_RELOAD_STRESS");
+    const int max_batch = stress != nullptr && std::string(stress) == "1" ? 1000 : 8000;
     int64_t cur_version = 0;
 
     {
@@ -3704,47 +3763,32 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
     PersistentIndex index(kPersistentIndexDir);
 
     {
-        // continue upsert key from 0 to N
-        vector<Key> keys(M);
-        vector<Slice> key_slices(M);
-        vector<IndexValue> values(M);
+        vector<Key> keys(max_batch);
+        vector<Slice> key_slices(max_batch);
+        vector<IndexValue> values(max_batch);
 
-        auto incre_key = [&](int step) {
-            for (int i = 0; i < M; i++) {
-                keys[i] = "test_varlen_" + std::to_string(i + step * M);
-                values[i] = i + step * M;
-                key_slices[i] = keys[i];
+        for (bool update : {false, true}) {
+            const int count = update ? kUpdated : N;
+            for (int start = 0; start < count;) {
+                // Reload snapshots for the short keys before growing the L2 files in larger batches.
+                // Keep the last 1000 updates in L0 so verification also finds mutable 17-byte keys.
+                const int remaining = count - start;
+                const int chunk = start < 20000 ? 1000 : max_batch;
+                const int batch = std::min(chunk, update && remaining > 1000 ? remaining - 1000 : remaining);
+                for (int i = 0; i < batch; ++i) {
+                    const int key = start + i;
+                    keys[i] = "test_varlen_" + std::to_string(key);
+                    key_slices[i] = keys[i];
+                    values[i] = update ? key + (key % 2 == 0 ? 111 : 222) : key;
+                }
+                std::vector<IndexValue> old_values(batch, IndexValue(NullIndexValue));
+                ASSERT_OK(index.load(index_meta));
+                ASSERT_OK(index.prepare(EditVersion(cur_version++, 0), batch));
+                ASSERT_OK(index.upsert(batch, key_slices.data(), values.data(), old_values.data()));
+                ASSERT_OK(index.commit(&index_meta));
+                ASSERT_OK(index.on_commited());
+                start += batch;
             }
-        };
-
-        auto update_key = [&](int step) {
-            for (int i = 0; i < M; i++) {
-                keys[i] = "test_varlen_" + std::to_string(i + step * M);
-                values[i] = i + step * M + ((i % 2 == 0) ? 111 : 222);
-                key_slices[i] = keys[i];
-            }
-        };
-
-        // 1. upsert
-        for (int i = 0; i < K; i++) {
-            incre_key(i);
-            std::vector<IndexValue> old_values(M, IndexValue(NullIndexValue));
-            ASSERT_OK(index.load(index_meta));
-            ASSERT_OK(index.prepare(EditVersion(cur_version++, 0), M));
-            ASSERT_OK(index.upsert(M, key_slices.data(), values.data(), old_values.data()));
-            ASSERT_OK(index.commit(&index_meta));
-            ASSERT_OK(index.on_commited());
-        }
-
-        // 2. update half key
-        for (int i = 0; i < K - 2; i++) {
-            update_key(i);
-            std::vector<IndexValue> old_values(M, IndexValue(NullIndexValue));
-            ASSERT_OK(index.load(index_meta));
-            ASSERT_OK(index.prepare(EditVersion(cur_version++, 0), M));
-            ASSERT_OK(index.upsert(M, key_slices.data(), values.data(), old_values.data()));
-            ASSERT_OK(index.commit(&index_meta));
-            ASSERT_OK(index.on_commited());
         }
     }
 
@@ -3755,7 +3799,7 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
         key_slices.reserve(N);
         for (int i = 0; i < N; i++) {
             keys[i] = "test_varlen_" + std::to_string(i);
-            if (i < N - M * 2) {
+            if (i < kUpdated) {
                 values.emplace_back(i + ((i % 2 == 0) ? 111 : 222));
             } else {
                 values.emplace_back(i);
@@ -3778,7 +3822,9 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
 
     {
         // 3. verify after l2 compaction
+        ASSERT_GT(index_meta.l2_versions_size(), 1);
         ASSERT_OK(index.TEST_major_compaction(index_meta));
+        ASSERT_EQ(1, index_meta.l2_versions_size());
         verify_fn(index);
     }
 
@@ -3790,7 +3836,6 @@ TEST_P(PersistentIndexTest, test_multi_l2_not_tmp_l1_update) {
     }
 
     ASSERT_TRUE(fs::remove_all(kPersistentIndexDir).ok());
-    config::max_allow_pindex_l2_num = old_config;
 }
 
 TEST_P(PersistentIndexTest, pindex_major_compact_meta) {

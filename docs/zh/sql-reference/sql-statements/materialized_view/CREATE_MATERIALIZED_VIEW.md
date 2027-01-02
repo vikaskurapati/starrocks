@@ -76,8 +76,9 @@ SELECT select_expr[, select_expr ...]
   > - 同步物化视图不支持 JOIN、以及 GROUP BY 的 HAVING 子句。
   > - 从 v3.1 开始，每个同步物化视图支持为基表的每一列使用多个聚合函数，支持形如 `select b, sum(a), min(a) from table group by b` 形式的查询语句。
   > - 从 v3.1 开始，同步物化视图支持 SELECT 和聚合函数的复杂表达式，即形如 `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b` 或 `select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table` 的查询语句。同步物化视图的复杂表达式有以下限制：
-  >   - 每个复杂表达式必须有一个列名，并且基表所有同步物化视图中的不同复杂表达式的别名必须不同。例如，查询语句 `select b, sum(a + 1) as sum_a from table group by b` 和`select b, sum(a) as sum_a from table group by b` 不能同时用于为相同的基表创建同步物化视图，你可以为同一复杂表达式设置多个不同别名。
+  >   - 每个复杂表达式必须有一个列名，并且基表所有同步物化视图中的不同复杂表达式的别名必须不同。例如，查询语句 `select b, sum(a + 1) as sum_a from table group by b` 和`select b, sum(a) as sum_a from table group by b` 不能同时用于为相同的基表创建同步物化视图，你可以为同一复杂表达式设置多个不同别名。STRUCT 的子字段（例如 `st.a`）也属于复杂表达式。
   >   - 您可以通过执行 `EXPLAIN <sql_statement>` 来查看您的查询是否被使用复杂表达式创建的同步物化视图改写。更多信息请参见[查询分析](../../../best_practices/query_tuning/query_planning.md)。
+  > - 同步物化视图可以在表达式中使用 `GEOGRAPHY` 和 `GEOMETRY` 值，包括嵌套在容器中的值。同步物化视图的每个输出列的类型既不能是 `GEOGRAPHY` 或 `GEOMETRY`，也不能包含这两种类型中的任何一种。例如，可以使用 `length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))`。
 
 - WHERE （选填）
 
@@ -97,6 +98,21 @@ SELECT select_expr[, select_expr ...]
   
     - 如果物化视图是聚合类型，则所有的分组列自动补充为排序列。
     - 如果物化视图是非聚合类型，则系统根据前缀列自动选择排序列。
+
+### 定义的解析规则
+
+StarRocks 按以下固定规则解析同步物化视图的查询语句，与执行 CREATE MATERIALIZED VIEW 的会话设置无关。此后每次重新解析该定义（例如 FE 重启后，或从备份恢复物化视图后）都沿用同样的规则，因此定义的含义保持不变：
+
+- 除当前 Catalog 和 `sql_mode` 外，会话变量一律取默认值。执行 CREATE MATERIALIZED VIEW 时生效的 `sql_mode` 随物化视图一同记录，此后始终按该值解析。
+- 以基表所在的数据库作为当前数据库。未指定数据库的函数名（例如 UDF）在该数据库中查找。
+- 带数据库名限定的列名，按 FROM 子句中写明的数据库解析；FROM 子句没有写数据库时，按基表所在数据库的当前名称解析。因此，如果列名带了数据库名，FROM 子句中也要写明数据库，否则数据库改名后该物化视图将不可用。
+
+查询语句中不能使用以下内容：
+
+- 子查询。
+- 用户变量（`@var`）和系统变量（`@@var`）。
+- 读取 FE 元数据的函数（例如 `inspect_table_partition_info`）以及 URL 预签名函数（例如 `get_presigned_url`）。
+- 自动生成的列名与基表列同名的表达式。例如，基表已有名为 `mv_sum_v` 的列时，不能使用 `SUM(v)`。
 
 ### 在存算分离 Range 分布表上创建
 
@@ -125,7 +141,7 @@ GROUP BY store_id;
 
 现有的单表、表达式和基表模型限制仍然适用。Range 同步物化视图不支持存算一体集群或主键基表。基表包含 `AUTO_INCREMENT` 列时，视图列不能由该列计算得出，但可以直接选择该列，或在 `WHERE` 子句中按该列过滤。创建时，每个逻辑分区必须恰好对应一个物理分区，支持多个逻辑分区。创建前，请完成所有 FE 的协调升级：旧版本 FE 无法安全地恢复此类 Range 视图的元数据。对此类视图执行 tablet 切分或合并前，还需升级所有 CN。
 
-基表设置了 `colocate_with` 时，视图的排序键必须以 Colocated Column 开头，列的顺序和类型均须与之一致。同步物化视图的排序键是 `SELECT` 列表开头的非聚合列，顺序与 `SELECT` 中一致；如果视图不含 `GROUP BY`、聚合函数或 `DISTINCT`，排序键取 `SELECT` 列表的前缀（最多三列、不超过 36 字节；遇到 VARCHAR 列时取到该列为止，遇到不能作为键的类型（如 FLOAT、DOUBLE）时在该列之前截止），`ORDER BY` 对它不起作用。如需为这类视图自行指定排序键，请改用 `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)`。
+自 v4.2.1 起支持在设置了 `colocate_with` 的基表上创建同步物化视图。基表设置了 `colocate_with` 时，视图的排序键必须以 Colocated Column 开头，列的顺序和类型均须与之一致。同步物化视图的排序键是 `SELECT` 列表开头的非聚合列，顺序与 `SELECT` 中一致；如果视图不含 `GROUP BY`、聚合函数或 `DISTINCT`，排序键取 `SELECT` 列表的前缀（最多三列、不超过 36 字节；遇到 VARCHAR 列时取到该列为止，遇到不能作为键的类型（如 FLOAT、DOUBLE）时在该列之前截止），`ORDER BY` 对它不起作用。如需为这类视图自行指定排序键，请改用 `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)`。
 
 Range 同步物化视图不支持表达式生成的 MV 列名与真实基表列重名。例如，基表已包含 `mv_sum_v` 时，不能使用 `SUM(v)`。请重命名冲突的基表列，或在支持别名的表达式中使用其他别名。直接选择名称以 `mv_` 开头的真实基表列仍受支持。
 
@@ -182,6 +198,36 @@ SELECT
 FROM t1
 GROUP BY dt;
 ```
+
+### Schema 变更与可用性 \{#schema-changes-and-availability}
+
+同步物化视图存在期间，基表上的以下 schema 变更会被拒绝，报错信息会提示先删除该物化视图：
+
+- 导致表达式列（物化视图中由表达式计算得出的列）的类型发生变化，例如修改表达式所引用基表列的类型。
+- 导致物化视图的表达式或 WHERE 子句改为引用其他基表列，例如新增或重命名列后，定义中的列名指向了另一列。
+- 导致定义无法再解析，例如删除定义引用的列。
+- 新增与表达式列同名的基表列。
+- 重命名物化视图使用的列。
+- 物化视图无法解析或定义已变化（见下文）期间的任何 schema 变更。
+
+FE 重启等情况下，StarRocks 会按基表当前的表结构重新解析每个同步物化视图的定义。如果定义已无法解析，或解析结果与物化视图不再一致，该物化视图即失效：[SHOW MATERIALIZED VIEWS](SHOW_MATERIALIZED_VIEW.md) 和 [`information_schema.materialized_views`](../../information_schema/materialized_views.md) 中的 `is_active` 为 `false`，`inactive_reason` 给出原因。失效的同步物化视图不再用于查询改写，通过 `[_SYNC_MV_]` 直接查询会报以下错误：
+
+```Plain
+Synchronous materialized view <mv_name> is not available; see SHOW MATERIALIZED VIEWS
+```
+
+同步物化视图在以下两种情况下失效：
+
+- 定义已变化：定义仍可解析，但某个表达式列的类型与创建时不同；或者有基表列与表达式列同名；或者该物化视图由早期版本创建，为查询改写保存的定义文本已与它不一致。导入基表时仍会写入该物化视图，但在删除并重新创建该物化视图之前，基表上的 schema 变更都会被拒绝。
+- 无法解析：按基表当前的表结构已无法解析该定义，例如定义调用的函数已被删除。在删除该物化视图之前，导入基表都会失败并报以下错误。DROP MATERIALIZED VIEW 仍可正常执行。
+
+```Plain
+Cannot load into table <table_name>: synchronous materialized view <mv_name> is unresolvable: <reason>. Drop the materialized view to resume loading.
+```
+
+FE 监控指标 [`mv_sync_inactive_count`](../../../administration/management/monitoring/metrics-materialized_view.md#mv_sync_inactive_count) 按上述两种情况分别统计失效的同步物化视图数量，标签 `state` 的取值为 `definition_changed` 或 `unresolvable`。
+
+以上规则仅适用于通过 CREATE MATERIALIZED VIEW 创建的物化视图，不影响通过 CREATE TABLE 的 ROLLUP 子句或 `ALTER TABLE ... ADD ROLLUP` 创建的 Rollup。
 
 ## 异步物化视图
 
@@ -414,7 +460,7 @@ ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");
     有关通用分区表达式 TTL 和 `force_mv` 语义的详细指导，参考 [示例六](#示例)。
 
 - `storage_volume`：如果您使用存算分离集群，则需要指定创建物化视图的 Storage Volume 名称。该属性自 v3.1 版本起支持。如果未指定该属性，则使用数据库的 Storage Volume；如果数据库未设置 Storage Volume，则使用默认 Storage Volume。示例：`"storage_volume" = "def_volume"`。
-- `file_bundling`：是否为异步物化视图启用 File Bundling 优化。该属性仅适用于存算分离集群，自 v26.2 版本起支持。如果未指定该属性，则由 FE 配置项 `enable_file_bundling`（默认值：`true`）决定。已有的物化视图在升级后仍不启用 File Bundling，可以通过 [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md) 修改该属性。File Bundling 的作用以及修改该属性的限制，参见 [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) 中的 `file_bundling` 属性。
+- `file_bundling`：是否为异步物化视图启用 File Bundling 优化。该属性仅适用于存算分离集群，自 v4.2.1 版本起支持。如果未指定该属性，则由 FE 配置项 `enable_file_bundling`（默认值：`true`）决定。已有的物化视图在升级后仍不启用 File Bundling，可以通过 [ALTER MATERIALIZED VIEW](ALTER_MATERIALIZED_VIEW.md) 修改该属性。File Bundling 的作用以及修改该属性的限制，参见 [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) 中的 `file_bundling` 属性。
 - `force_external_table_query_rewrite`: 是否启用基于 External Catalog 的物化视图的查询改写。该属性自 v3.2 起支持。有效值：
   - `true`（自 v3.2 变为默认值）：启用基于 External Catalog 的物化视图的查询改写。
   - `false`：禁用基于 External Catalog 的物化视图的查询改写。
@@ -445,6 +491,8 @@ ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");
 **query_statement**（必填）
 
 创建异步物化视图的查询语句，其结果即为异步物化视图中的数据。从 v3.1.6 版本开始，StarRocks 支持使用 Common Table Expression (CTE) 创建异步物化视图。
+
+查询语句不能指定读取某张表的哪些 Tablet 或副本，即表名后不能带 `TABLET (...)` 或 `REPLICA (...)`。查询语句引用的视图同样受此限制。如果只需要物化基表的部分数据，请使用 WHERE 子句进行过滤。
 
 ### 查询异步物化视图
 

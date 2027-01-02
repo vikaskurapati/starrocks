@@ -308,6 +308,7 @@ TEST_F(LakeCompactionSchedulerTest, test_submit_compact_after_stop) {
     CompactRequest request;
     CompactResponse response;
     request.add_tablet_ids(_tablet_metadata->id());
+    request.add_tablet_ids(next_id());
     request.set_timeout_ms(60 * 1000);
     request.set_txn_id(next_id());
     request.set_version(1);
@@ -315,6 +316,29 @@ TEST_F(LakeCompactionSchedulerTest, test_submit_compact_after_stop) {
     _compaction_scheduler.compact(nullptr, &request, &response, cb);
     l1->wait();
     EXPECT_EQ(response.status().status_code(), TStatusCode::ABORTED);
+    // Every tablet is reported failed. The FE takes a tablet that is not in failed_tablets as compacted.
+    ASSERT_EQ(request.tablet_ids_size(), response.failed_tablets_size());
+    for (int i = 0; i < request.tablet_ids_size(); i++) {
+        EXPECT_EQ(request.tablet_ids(i), response.failed_tablets(i));
+    }
+}
+
+// The callback takes the table's enable_tablet_write_log property from the request when it is built: a parallel
+// subtask holds the callback, not the request, and reads the property there.
+TEST_F(LakeCompactionSchedulerTest, test_callback_enable_tablet_write_log) {
+    CompactResponse response;
+    {
+        CompactRequest request;
+        auto cb = std::make_shared<CompactionTaskCallback>(nullptr, &request, &response, nullptr);
+        EXPECT_FALSE(cb->enable_tablet_write_log());
+    }
+    {
+        CompactRequest request;
+        request.set_enable_tablet_write_log(true);
+        auto cb = std::make_shared<CompactionTaskCallback>(nullptr, &request, &response, nullptr);
+        request.set_enable_tablet_write_log(false);
+        EXPECT_TRUE(cb->enable_tablet_write_log());
+    }
 }
 
 TEST_F(LakeCompactionSchedulerTest, test_compaction_cancel) {

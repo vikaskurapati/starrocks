@@ -14,22 +14,28 @@
 
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
+#include "column/column_helper.h"
 #include "column/fixed_length_column.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "common/status.h"
 #include "connector/iceberg/iceberg_connector.h"
 #include "connector_primitive/sink_memory_manager.h"
 #include "formats/io/async_flush_stream_poller.h"
+#include "gutil/casts.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/mem_tracker.h"
@@ -178,14 +184,14 @@ protected:
         MockChunkSink* data_sink;
     };
 
-    SinkWithMocks create_row_delta_sink_with_mocks(int32_t op_code_index = 3) {
+    SinkWithMocks create_row_delta_sink_with_mocks(int32_t op_code_slot_id = 3) {
         auto delete_sink = std::make_unique<MockChunkSink>(_runtime_state.get());
         auto data_sink = std::make_unique<MockChunkSink>(_runtime_state.get());
         auto* delete_ptr = delete_sink.get();
         auto* data_ptr = data_sink.get();
 
         auto row_delta_sink = std::make_unique<IcebergRowDeltaSink>(std::move(delete_sink), std::move(data_sink),
-                                                                    op_code_index, _runtime_state.get());
+                                                                    op_code_slot_id, _runtime_state.get());
 
         return {std::move(row_delta_sink), delete_ptr, data_ptr};
     }
@@ -262,7 +268,7 @@ TEST_F(IcebergRowDeltaSinkTest, op_code_routing) {
 }
 
 TEST_F(IcebergRowDeltaSinkTest, update_without_routing_column_forwards_to_both_sub_sinks) {
-    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_index=*/-1);
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
 
     auto chunk = build_update_chunk({"file1.parquet", "file2.parquet"}, {0, 7}, {"val0", "val1"});
 
@@ -276,6 +282,151 @@ TEST_F(IcebergRowDeltaSinkTest, update_without_routing_column_forwards_to_both_s
     ASSERT_EQ(data_mock->received_chunks.size(), 1u);
     EXPECT_EQ(delete_mock->received_chunks[0].get(), chunk.get());
     EXPECT_EQ(data_mock->received_chunks[0].get(), chunk.get());
+}
+
+// The data column (slot 2) as an identity partition, as the provider sets it when rows are shuffled by data file
+static void partition_by_data_column(IcebergRowDeltaSink* sink) {
+    std::vector<std::unique_ptr<ColumnEvaluator>> evaluators;
+    evaluators.push_back(std::make_unique<ColumnSlotIdEvaluator>(2, TYPE_VARCHAR_DESC));
+    ASSERT_OK(ColumnEvaluator::init(evaluators));
+    sink->set_partitioning(std::move(evaluators), {"identity"});
+}
+
+// Each chunk the sub-sink gets has one partition value in the data column
+static void expect_single_partition_chunks(const MockChunkSink* sub_sink_mock) {
+    // Column::EQUALS_TRUE has no out-of-class definition, so EXPECT_EQ cannot bind it by reference
+    constexpr int kEqualsTrue = Column::EQUALS_TRUE;
+    for (const auto& chunk : sub_sink_mock->received_chunks) {
+        auto column = chunk->get_column_by_index(2);
+        for (size_t i = 1; i < chunk->num_rows(); ++i) {
+            EXPECT_EQ(column->equals(i, *column, 0), kEqualsTrue);
+        }
+    }
+}
+
+// The rows a sub-sink got, as "partition:_file:_pos"
+static std::multiset<std::string> received_rows(const MockChunkSink* sub_sink_mock) {
+    std::multiset<std::string> rows;
+    for (const auto& chunk : sub_sink_mock->received_chunks) {
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            rows.insert(fmt::format("{}:{}:{}", chunk->get_column_by_slot_id(2)->get(i).get_slice().to_string(),
+                                    chunk->get_column_by_slot_id(0)->get(i).get_slice().to_string(),
+                                    chunk->get_column_by_slot_id(1)->get(i).get_int64()));
+        }
+    }
+    return rows;
+}
+
+// Rows shuffled by data file mix partitions in a chunk. Both sub-sinks name a chunk's partition from its first row, so
+// both get one partition per chunk. Rows of one partition need not be adjacent.
+TEST_F(IcebergRowDeltaSinkTest, splits_delete_and_data_rows_by_partition) {
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks();
+    partition_by_data_column(sink.get());
+
+    // UPDATE p1, UPDATE p1, UPDATE p2, INSERT p1, DELETE p3, NO_OP p2, INSERT p4
+    ASSERT_OK(sink->add(build_chunk({"f1", "f1", "f2", "", "f3", "", ""}, {0, 1, 2, 0, 3, 0, 0},
+                                    {"p1", "p1", "p2", "p1", "p3", "p2", "p4"}, {2, 2, 2, 3, 1, 0, 3})));
+
+    EXPECT_EQ(delete_mock->received_chunks.size(), 3u);
+    expect_single_partition_chunks(delete_mock);
+    EXPECT_EQ(received_rows(delete_mock), (std::multiset<std::string>{"p1:f1:0", "p1:f1:1", "p2:f2:2", "p3:f3:3"}));
+    EXPECT_EQ(data_mock->received_chunks.size(), 3u);
+    expect_single_partition_chunks(data_mock);
+    EXPECT_EQ(received_rows(data_mock),
+              (std::multiset<std::string>{"p1:f1:0", "p1:f1:1", "p2:f2:2", "p1::0", "p4::0"}));
+    // each statement row counts once, the NO_OP one does not count
+    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 6);
+}
+
+// The chunks of a split hold their own rows only: with a partition per few rows, room for all rows in each is a lot more
+TEST_F(IcebergRowDeltaSinkTest, split_chunks_take_the_memory_of_their_rows) {
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
+    partition_by_data_column(sink.get());
+
+    constexpr int kRows = 4096;
+    std::vector<std::string> files(kRows, "f1");
+    std::vector<int64_t> positions(kRows);
+    std::vector<std::string> partitions(kRows);
+    for (int i = 0; i < kRows; ++i) {
+        positions[i] = i;
+        partitions[i] = "p" + std::to_string(i % 1024);
+    }
+    auto chunk = build_update_chunk(files, positions, partitions);
+    ASSERT_OK(sink->add(chunk));
+
+    ASSERT_EQ(data_mock->received_chunks.size(), 1024u);
+    EXPECT_EQ(data_mock->total_rows, kRows);
+    size_t memory = 0;
+    for (const auto& partition_chunk : data_mock->received_chunks) {
+        memory += partition_chunk->memory_usage();
+    }
+    EXPECT_LT(memory, 10 * chunk->memory_usage());
+}
+
+// An UPDATE (no op_code) splits the same way, and a chunk of one partition reaches both sub-sinks uncopied
+TEST_F(IcebergRowDeltaSinkTest, update_splits_delete_and_data_rows_by_partition) {
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
+    partition_by_data_column(sink.get());
+
+    ASSERT_OK(sink->add(build_update_chunk({"f1", "f2", "f1"}, {0, 1, 2}, {"p1", "p2", "p1"})));
+    const std::multiset<std::string> expected{"p1:f1:0", "p2:f2:1", "p1:f1:2"};
+    for (const auto* sub_sink_mock : {delete_mock, data_mock}) {
+        EXPECT_EQ(sub_sink_mock->received_chunks.size(), 2u);
+        expect_single_partition_chunks(sub_sink_mock);
+        EXPECT_EQ(received_rows(sub_sink_mock), expected);
+    }
+
+    auto single = build_update_chunk({"f3", "f3"}, {0, 1}, {"p3", "p3"});
+    ASSERT_OK(sink->add(single));
+    ASSERT_EQ(delete_mock->received_chunks.size(), 3u);
+    EXPECT_EQ(delete_mock->received_chunks[2].get(), single.get());
+    ASSERT_EQ(data_mock->received_chunks.size(), 3u);
+    EXPECT_EQ(data_mock->received_chunks[2].get(), single.get());
+    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 5);
+}
+
+// A constant partition column holds one value, so a row other than 0 cannot be read from it
+TEST_F(IcebergRowDeltaSinkTest, splits_by_partition_next_to_a_constant_partition_column) {
+    for (bool null_constant : {false, true}) {
+        auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
+        std::vector<std::unique_ptr<ColumnEvaluator>> evaluators;
+        evaluators.push_back(std::make_unique<ColumnSlotIdEvaluator>(2, TYPE_VARCHAR_DESC));
+        evaluators.push_back(std::make_unique<ColumnSlotIdEvaluator>(0, TYPE_VARCHAR_DESC));
+        ASSERT_OK(ColumnEvaluator::init(evaluators));
+        sink->set_partitioning(std::move(evaluators), {"identity", "identity"});
+
+        auto chunk = build_update_chunk({"a", "b", "b", "b"}, {0, 1, 2, 3}, {"p", "p", "p", "p"});
+        chunk->update_column(null_constant ? ColumnHelper::create_const_null_column(4)
+                                           : ColumnHelper::create_const_column<TYPE_VARCHAR>("p", 4),
+                             2);
+        ASSERT_OK(sink->add(chunk));
+        for (const auto* sub_sink_mock : {delete_mock, data_mock}) {
+            ASSERT_EQ(sub_sink_mock->received_chunks.size(), 2u);
+            EXPECT_EQ(sub_sink_mock->received_chunks[0]->num_rows(), 1u);
+            EXPECT_EQ(sub_sink_mock->received_chunks[1]->num_rows(), 3u);
+        }
+    }
+}
+
+// A NULL partition value is a different partition from the string "null"
+TEST_F(IcebergRowDeltaSinkTest, splits_null_partition_from_the_string_null) {
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
+    partition_by_data_column(sink.get());
+
+    auto chunk = build_update_chunk({"f4", "f4"}, {0, 1}, {"null", ""});
+    auto values = BinaryColumn::create();
+    values->append("null");
+    values->append("");
+    auto nulls = NullColumn::create();
+    nulls->append(0);
+    nulls->append(1);
+    chunk->update_column(NullableColumn::create(std::move(values), std::move(nulls)), 2);
+    ASSERT_OK(sink->add(chunk));
+    for (const auto* sub_sink_mock : {delete_mock, data_mock}) {
+        ASSERT_EQ(sub_sink_mock->received_chunks.size(), 2u);
+        EXPECT_EQ(sub_sink_mock->received_chunks[0]->num_rows(), 1u);
+        EXPECT_EQ(sub_sink_mock->received_chunks[1]->num_rows(), 1u);
+    }
 }
 
 // Test 3: Verify add() with an empty chunk returns OK without invoking sub-sinks
@@ -344,7 +495,7 @@ TEST_F(IcebergRowDeltaSinkTest, init_wires_distinct_outer_and_sub_sink_mem_manag
     auto* delete_ptr = delete_sink.get();
     auto* data_ptr = data_sink.get();
 
-    IcebergRowDeltaSink sink(std::move(delete_sink), std::move(data_sink), /*op_code_index=*/3, _runtime_state.get());
+    IcebergRowDeltaSink sink(std::move(delete_sink), std::move(data_sink), /*op_code_slot_id=*/3, _runtime_state.get());
     formats::AsyncFlushStreamPoller poller;
 
     ASSERT_OK(sink.init(&poller, nullptr, &mgr));
@@ -440,6 +591,153 @@ TEST_F(IcebergRowDeltaSinkTest, status_surfaces_sub_sink_error) {
         ASSERT_TRUE(st.is_io_error()) << st;
         ASSERT_THAT(std::string(st.message()), testing::HasSubstr("data writer close failed"));
     }
+}
+
+// Test 13: Verify slot_id-based op_code access works with the actual
+// Iceberg MERGE INTO column layout from issue #86814.
+//
+// The actual physical chunk layout from the EXPLAIN plan is:
+//   Sink output expressions: [16, 17, 18, 2, 3, 4, 19]
+//   Project output columns: [2, 4, 16, 17, 18, 19, 20]
+//   Decode transformation: dictionary slot 20 -> decoded string slot 3
+//   Final physical chunk: [2, 4, 16, 17, 18, 19, 3]
+//
+// Therefore:
+//   op_code slot ID = 19, physical index = 5
+//   decoded kind slot ID = 3, physical index = 6
+//
+// The bug was that position-based access (get_column_by_index(total_slots-1))
+// would return the decoded_kind column at index 6 instead of the op_code
+// column, causing "Unknown op_code" errors when dictionary-optimized columns
+// are involved.
+TEST_F(IcebergRowDeltaSinkTest, op_code_slot_id_with_reordered_columns) {
+    // Create sink with op_code_slot_id=19 (matching the actual EXPLAIN plan)
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/19);
+
+    // Build a 7-column chunk matching the exact physical order from EXPLAIN:
+    // [slot2, slot4, slot16, slot17, slot18, slot19=op_code, slot3=decoded_kind]
+    // Physical indices: [0,      1,      2,       3,       4,      5,          6]
+    auto chunk = std::make_shared<Chunk>();
+
+    // Column 0: slot 2 (projected column, e.g., partition column)
+    auto col2 = BinaryColumn::create();
+    for (const auto& v : {"p2_0", "p2_1", "p2_2", "p2_3"}) col2->append(v);
+    chunk->append_column(col2, 2);
+
+    // Column 1: slot 4 (another projected column)
+    auto col4 = FixedLengthColumn<int64_t>::create();
+    for (auto p : {100, 200, 300, 400}) col4->append(p);
+    chunk->append_column(col4, 4);
+
+    // Column 2: slot 16 (sink output expression 0: _file)
+    auto file_col = BinaryColumn::create();
+    for (const auto& f : {"file1.parquet", "file1.parquet", "file2.parquet", ""}) file_col->append(f);
+    chunk->append_column(file_col, 16);
+
+    // Column 3: slot 17 (sink output expression 1: _pos)
+    auto pos_col = FixedLengthColumn<int64_t>::create();
+    for (auto p : {0, 1, 2, 0}) pos_col->append(p);
+    chunk->append_column(pos_col, 17);
+
+    // Column 4: slot 18 (sink output expression 2: data column)
+    auto data_col = BinaryColumn::create();
+    for (const auto& v : {"val0", "val1", "val2", "val3"}) data_col->append(v);
+    chunk->append_column(data_col, 18);
+
+    // Column 5: slot 19 = op_code (sink output expression 3) - PHYSICALLY AT INDEX 5
+    auto op_col = FixedLengthColumn<int8_t>::create();
+    // op_codes: NO_OP(0), DELETE(1), UPDATE(2), INSERT(3)
+    for (int8_t op : {0, 1, 2, 3}) op_col->append(op);
+    chunk->append_column(op_col, 19); // slot_id 19 - this is op_code
+
+    // Column 6: slot 3 (decoded kind from DictDecodeOperator) - PHYSICALLY AT INDEX 6
+    auto kind_col = FixedLengthColumn<int8_t>::create();
+    // These values are deliberately outside the range of valid op codes.
+    for (int8_t k : {10, 11, 12, 13}) kind_col->append(k);
+    chunk->append_column(kind_col, 3); // slot_id 3 - decoded kind
+
+    // Verify column count is correct
+    EXPECT_EQ(chunk->num_columns(), 7);
+    EXPECT_EQ(chunk->num_rows(), 4);
+
+    // Verify all slot_id mappings are correctly maintained
+    EXPECT_TRUE(chunk->is_slot_exist(2));  // project col at physical index 0
+    EXPECT_TRUE(chunk->is_slot_exist(4));  // project col at physical index 1
+    EXPECT_TRUE(chunk->is_slot_exist(16)); // _file at physical index 2
+    EXPECT_TRUE(chunk->is_slot_exist(17)); // _pos at physical index 3
+    EXPECT_TRUE(chunk->is_slot_exist(18)); // data col at physical index 4
+    EXPECT_TRUE(chunk->is_slot_exist(19)); // op_code at physical index 5
+    EXPECT_TRUE(chunk->is_slot_exist(3));  // decoded kind at physical index 6
+
+    // Verify get_column_by_slot_id correctly retrieves op_code column
+    // This is the critical assertion: with slot_id=19, we must get the op_code column
+    // regardless of it being physically at index 5, not at total_slots-1=6
+    auto op_code_column = chunk->get_column_by_slot_id(19);
+    ASSERT_NE(op_code_column, nullptr);
+    auto* op_data = down_cast<const FixedLengthColumn<int8_t>*>(op_code_column.get());
+    ASSERT_NE(op_data, nullptr);
+    EXPECT_EQ(op_data->get_data()[0], 0); // NO_OP
+    EXPECT_EQ(op_data->get_data()[1], 1); // DELETE
+    EXPECT_EQ(op_data->get_data()[2], 2); // UPDATE
+    EXPECT_EQ(op_data->get_data()[3], 3); // INSERT
+
+    ASSERT_OK(sink->add(chunk));
+
+    // DELETE(1) and UPDATE(2) go to delete sink => 2 rows
+    EXPECT_EQ(delete_mock->total_rows, 2);
+    // UPDATE(2) and INSERT(3) go to data sink => 2 rows
+    EXPECT_EQ(data_mock->total_rows, 2);
+    // DELETE, UPDATE and INSERT each count once; NO_OP does not count.
+    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 3);
+
+    // Verify delete chunk content: rows 1 and 2 (DELETE and UPDATE)
+    ASSERT_EQ(delete_mock->received_chunks.size(), 1);
+    auto& del_chunk = delete_mock->received_chunks[0];
+    EXPECT_EQ(del_chunk->num_rows(), 2);
+    EXPECT_EQ(del_chunk->num_columns(), 7); // All 7 columns preserved
+
+    // Verify data chunk content: rows 2 and 3 (UPDATE and INSERT)
+    ASSERT_EQ(data_mock->received_chunks.size(), 1);
+    auto& dat_chunk = data_mock->received_chunks[0];
+    EXPECT_EQ(dat_chunk->num_rows(), 2);
+    EXPECT_EQ(dat_chunk->num_columns(), 7); // All 7 columns preserved
+
+    // Verify op_code values are correctly preserved in filtered chunks
+    // Using slot_id 19 to access the op_code column (even though it's physically at index 5)
+    auto* del_op_col = down_cast<const FixedLengthColumn<int8_t>*>(del_chunk->get_column_by_slot_id(19).get());
+    ASSERT_NE(del_op_col, nullptr);
+    // op_codes should be 1 (DELETE) and 2 (UPDATE) for the delete chunk
+    EXPECT_EQ(del_op_col->get_data()[0], 1);
+    EXPECT_EQ(del_op_col->get_data()[1], 2);
+
+    auto* dat_op_col = down_cast<const FixedLengthColumn<int8_t>*>(dat_chunk->get_column_by_slot_id(19).get());
+    ASSERT_NE(dat_op_col, nullptr);
+    // op_codes should be 2 (UPDATE) and 3 (INSERT) for the data chunk
+    EXPECT_EQ(dat_op_col->get_data()[0], 2);
+    EXPECT_EQ(dat_op_col->get_data()[1], 3);
+
+    // Verify decoded_kind column is also correctly accessible via slot_id 3
+    auto* del_kind_col = down_cast<const FixedLengthColumn<int8_t>*>(del_chunk->get_column_by_slot_id(3).get());
+    ASSERT_NE(del_kind_col, nullptr);
+    EXPECT_EQ(del_kind_col->get_data()[0], 11);
+    EXPECT_EQ(del_kind_col->get_data()[1], 12);
+
+    auto* dat_kind_col = down_cast<const FixedLengthColumn<int8_t>*>(dat_chunk->get_column_by_slot_id(3).get());
+    ASSERT_NE(dat_kind_col, nullptr);
+    EXPECT_EQ(dat_kind_col->get_data()[0], 12);
+    EXPECT_EQ(dat_kind_col->get_data()[1], 13);
+
+    // Verify data column values in data chunk (slot 18, physical index 4)
+    auto* dat_col = down_cast<const BinaryColumn*>(dat_chunk->get_column_by_slot_id(18).get());
+    ASSERT_NE(dat_col, nullptr);
+    EXPECT_EQ(dat_col->get_slice(0).to_string(), "val2");
+    EXPECT_EQ(dat_col->get_slice(1).to_string(), "val3");
+
+    // Verify _file values in delete chunk (slot 16, physical index 2)
+    auto* del_file_col = down_cast<const BinaryColumn*>(del_chunk->get_column_by_slot_id(16).get());
+    ASSERT_NE(del_file_col, nullptr);
+    EXPECT_EQ(del_file_col->get_slice(0).to_string(), "file1.parquet");
+    EXPECT_EQ(del_file_col->get_slice(1).to_string(), "file2.parquet");
 }
 
 } // namespace starrocks::connector

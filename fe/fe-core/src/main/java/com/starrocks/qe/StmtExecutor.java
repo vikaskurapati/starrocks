@@ -58,11 +58,14 @@ import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.ResourceGroupClassifier;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
@@ -132,6 +135,7 @@ import com.starrocks.planner.IcebergRowDeltaSink;
 import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanNodeId;
@@ -284,6 +288,7 @@ import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TQueryType;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TSinkCommitInfo;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
 import com.starrocks.transaction.GlobalTransactionMgr;
@@ -351,6 +356,9 @@ public class StmtExecutor {
     private static final Gson GSON = new Gson();
 
     private static final AtomicLong STMT_ID_GENERATOR = new AtomicLong(0);
+    // How long an unload with file_name_prefix waits for its writers to stop before it gives up its claim on the
+    // path and prefix, see releaseFileNamePrefixOnceWritersStop.
+    private static final long FILE_NAME_PREFIX_RELEASE_WAIT_MS = 30_000L;
     // Timers named by fixed strings in the planner and scheduler.
     private static final List<String> PLANNER_STAGE_TIMERS = List.of(
             "Parser", "Total", "Analyzer", "Lock", "Transformer", "Optimizer", "ExecPlanBuild", "Prepare", "Deploy");
@@ -358,6 +366,8 @@ public class StmtExecutor {
     private final ConnectContext context;
     private final MysqlSerializer serializer;
     private final OriginStatement originStmt;
+    // originStmt with its credentials redacted, computed on first use; the same string when it has none
+    private String redactedOriginStmt;
     private StatementBase parsedStmt;
     private RuntimeProfile profile;
     private volatile Coordinator coord = null;
@@ -382,6 +392,8 @@ public class StmtExecutor {
     private Optional<Boolean> isForwardToLeaderOpt = Optional.empty();
     private HttpResultSender httpResultSender;
     private PrepareStmtContext prepareStmtContext = null;
+    // null when the session still has the settings the statement was parsed with
+    private PreparedQuery.ParserSettings parserSettings = null;
     private boolean isInternalStmt = false;
     // Stores the last generated exec plan, used to dump the plan to fe.plan.log on query failure.
     private ExecPlan lastExecPlan = null;
@@ -415,6 +427,8 @@ public class StmtExecutor {
         this(ctx, parsedStmt, false, deploymentFinished);
     }
 
+    // ctx stays marked as INTERNAL. A caller that runs an internal statement in the session of a client has to wrap it
+    // in ConnectContext.keepQuerySource(), or the statements of the client count as internal from then on.
     public static StmtExecutor newInternalExecutor(ConnectContext ctx, StatementBase parsedStmt) {
         // Set query source to INTERNAL for system/internal queries only if not already set
         if (ctx.getQuerySource().equals(QueryDetail.QuerySource.EXTERNAL)) {
@@ -647,6 +661,11 @@ public class StmtExecutor {
 
     public StatementBase getParsedStmt() {
         return parsedStmt;
+    }
+
+    // A packet is parsed as a whole, so a SET in it may have changed the settings before this statement runs.
+    void setParserSettings(PreparedQuery.ParserSettings parserSettings) {
+        this.parserSettings = parserSettings;
     }
 
     public String getPreparedStmtId() {
@@ -890,11 +909,14 @@ public class StmtExecutor {
                                 executeStmt.getStmtName());
                     }
                     PrepareStmt prepareStmt = prepareStmtContext.getStmt();
-                    parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
+                    parsedStmt = prepareStmtContext.getStmtToExecute(context)
+                            .assignValues(executeStmt.getParamsExpr());
                     parsedStmt.setOrigStmt(originStmt);
 
                     if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {
                         processQueryScopeHint();
+                        // execute() has recorded the warehouse of the session, the hint may name another one.
+                        context.getAuditEventBuilder().setWarehouse(context.getCurrentWarehouseName());
                     }
 
                     try {
@@ -960,13 +982,14 @@ public class StmtExecutor {
                     trace = trace.substring(0, maxLen) + "\n... truncated ...";
                 }
                 LOG.warn("Generate exec plan failed, dump optimizer trace (trace times optimizer)." +
-                                " query_id={}, sql={}, err={}\n{}", qid, sql, err, trace);
+                        " query_id={}, err={}\n{}\nsql={}", qid, err, trace, sql);
                 return;
             }
         }
 
-        LOG.warn("Generate exec plan failed. Planner profile: query_id={}, sql={}, err={}, profile={}",
-                qid, sql, err, buildPlannerProfile());
+        // Keep the error and profile before potentially huge SQL so log collection truncation preserves them.
+        LOG.warn("Generate exec plan failed. Planner profile: query_id={}, err={}, profile={}, sql={}",
+                qid, err, buildPlannerProfile(), sql);
     }
 
     // Under enable_sql_desensitize_in_log, only the timings of the fixed stages: other timer names (e.g. the Iceberg
@@ -1043,6 +1066,11 @@ public class StmtExecutor {
 
         RecursiveCTEExecutor cteExecutor = null;
         try {
+            if (parsedStmt instanceof PrepareStmt prepareStmt) {
+                // before the hints of the statement change the session
+                prepareStmtContext = new PrepareStmtContext(prepareStmt, context, null,
+                        parserSettings != null ? parserSettings : PreparedQuery.ParserSettings.of(sessionVariableBackup));
+            }
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
             if (parsedStmt.isExistQueryScopeHint()) {
                 processQueryScopeHint();
@@ -1168,6 +1196,7 @@ public class StmtExecutor {
                         new ExecuteExceptionHandler.RetryContext(0, execPlan, context, parsedStmt);
                 for (int i = 0; i < retryTime; i++) {
                     boolean needRetry = false;
+                    Throwable failure = null;
                     retryContext.setRetryTime(i);
                     // The plan this attempt actually runs. A previous iteration's
                     // ExecuteExceptionHandler.handle() may have replaced it via rebuildExecPlan(), so the
@@ -1194,12 +1223,17 @@ public class StmtExecutor {
                             LOG.info("transfer QueryId: {} to {}", DebugUtil.printId(context.getQueryId()),
                                     DebugUtil.printId(uuid));
                             context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
+                            // The failed attempt left its error in the state, and the profile of this one reads it.
+                            boolean isQuery = context.getState().isQuery();
+                            context.getState().reset();
+                            context.getState().setIsQuery(isQuery);
                             retryContext.prepareRetry();
                         }
 
                         handleQueryStmt(attemptPlan);
                         break;
                     } catch (Exception e) {
+                        failure = e;
                         // For Arrow Flight SQL, FE doesn't know whether the client has already pull data from BE.
                         // So FE cannot decide whether it is able to retry.
                         if (i == retryTime - 1 || context.isArrowFlightSql()) {
@@ -1225,6 +1259,9 @@ public class StmtExecutor {
                         } else {
                             throw e;
                         }
+                    } catch (Error e) {
+                        failure = e;
+                        throw e;
                     } finally {
                         recordScanStatsAttempt(i, attemptStartMs, attemptPlan, needRetry);
                         boolean isAsync = false;
@@ -1237,6 +1274,13 @@ public class StmtExecutor {
                                 // reset compute resource
                                 context.ensureCurrentComputeResourceAvailable();
                             } else {
+                                if (failure != null) {
+                                    // The final profile is built below from the state, before the exception reaches
+                                    // the handlers of this method, and a failure that no BE reported, e.g. the client
+                                    // is gone, has not touched the state yet. Not for an attempt that is retried:
+                                    // MySQLReadListener stops the query of a client that left only while it is running.
+                                    context.getState().setError(LogUtil.getUnwoundExceptionMessage(failure));
+                                }
                                 // Release all resources after the query finish as soon as possible, as query profile is
                                 // asynchronous which can be delayed a long time.
                                 if (coord != null) {
@@ -1269,6 +1313,13 @@ public class StmtExecutor {
                                                 context.getSessionVariable().getProfileTimeout() * 1000L);
                             } else {
                                 QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
+                            }
+                            // The record ties this query to the tuning guides it was planned with. A successful
+                            // run consumes it in analyzePlanWithExecStats. Settle it here in every other way the
+                            // query ends: a failure without a result batch, e.g. an instance that runs out of
+                            // memory before returning statistics, is only visible in the coordinator status.
+                            if (!needRetry) {
+                                handleTuningGuidesOfFailedQuery(coord != null ? coord.getExecStatus() : Status.OK);
                             }
                         }
                     }
@@ -1389,9 +1440,8 @@ public class StmtExecutor {
         } catch (StarRocksException e) {
             String sql = originStmt != null ? originStmt.originStmt : "";
             // analysis exception only print message, not print the stack
-            LOG.info("execute Exception, sql: {}, error: {}",
-                    LogUtil.redactSqlForLog(sql, parsedStmt),
-                    LogUtil.desensitizeMessage(e));
+            LOG.info("execute Exception, error: {}, sql: {}", LogUtil.desensitizeMessage(e),
+                    LogUtil.redactSqlForLog(sql, parsedStmt));
             context.getState().setError(LogUtil.getUnwoundExceptionMessage(e));
             if (parsedStmt instanceof KillStmt) {
                 // ignore kill stmt execute err(not monitor it)
@@ -1535,6 +1585,11 @@ public class StmtExecutor {
 
     private Map<String, String> collectQueryScopeSetVarHints(StatementBase stmt) {
         Map<String, String> hintSvs = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        if (stmt instanceof ExecuteStmt) {
+            // EXECUTE applies the hints of the statement that it runs.
+            PrepareStmtContext prepared = context.getPreparedStmt(((ExecuteStmt) stmt).getStmtName());
+            stmt = prepared == null ? null : prepared.getStmt().getInnerStmt();
+        }
         if (stmt == null || !stmt.isExistQueryScopeHint()) {
             return hintSvs;
         }
@@ -1605,22 +1660,31 @@ public class StmtExecutor {
                             throw new SemanticException(PARSER_ERROR_MSG.invalidUserVariableHint(entry.getKey(),
                                     "the user variable name in the hint must not match any existing variable names"));
                         }
-                        SetStmtAnalyzer.analyzeUserVariable(entry.getValue());
-                        SetStmtAnalyzer.calcuteUserVariable(entry.getValue());
-                        if (entry.getValue().getEvaluatedExpression() == null) {
+                        // Every EXECUTE of a prepared statement shares this hint, so compute the value in a copy.
+                        // The expression is copied too: the analyzer rewrites typeof(1), for example, in place.
+                        UserVariable hinted = entry.getValue();
+                        UserVariable userVariable = new UserVariable(hinted.getVariable(),
+                                hinted.getUnevaluatedExpression().clone(), hinted.isFromHint(), hinted.getPos());
+                        SetStmtAnalyzer.analyzeUserVariable(userVariable);
+                        SetStmtAnalyzer.calcuteUserVariable(userVariable);
+                        if (userVariable.getEvaluatedExpression() == null) {
+                            // reset() below also clears this flag of the statement that has the hint, and nothing
+                            // sets it again: the audit log and the query metrics would not count it as a query.
+                            boolean isQuery = context.getState().isQuery();
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
                                 context.setQueryId(uuid);
                                 context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
-                                entry.getValue().deriveUserVariableExpressionResult(context);
+                                userVariable.deriveUserVariableExpressionResult(context);
                             } finally {
                                 context.setQueryId(queryId);
                                 context.setExecutionId(executionId);
                                 context.resetReturnRows();
                                 context.getState().reset();
+                                context.getState().setIsQuery(isQuery);
                             }
                         }
-                        clonedUserVars.put(entry.getKey(), entry.getValue());
+                        clonedUserVars.put(entry.getKey(), userVariable);
                     }
                 }
             }
@@ -1898,9 +1962,14 @@ public class StmtExecutor {
         return subStmtExecutors;
     }
 
-    // Because this is called by other thread
-    public void cancel(String cancelledMessage) {
+    // Publish cancellation without waiting on the coordinator's deployment lock. The caller must
+    // still call cancel() to stop dispatched work once it has released the task scheduler lock.
+    public void markCancelled() {
         cancelled = true;
+    }
+
+    public void cancel(String cancelledMessage) {
+        markCancelled();
         if (parsedStmt instanceof DeleteStmt && ((DeleteStmt) parsedStmt).shouldHandledByDeleteHandler()) {
             DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
             long jobId = deleteStmt.getJobId();
@@ -1948,30 +2017,30 @@ public class StmtExecutor {
 
     // Handle kill statement.
     private void handleKill(ConnectContext killCtx, boolean killConnection) {
-        try {
-            if (killCtx.hasPendingForwardRequest()) {
-                forwardToLeader();
-                return;
+        Preconditions.checkNotNull(killCtx);
+        if (killCtx.hasPendingForwardRequest()) {
+            if (killConnection) {
+                // The connection is closed below whatever the leader answers, so check the privilege here.
+                checkKillPrivilege(killCtx);
             }
-        } catch (Exception e) {
-            LOG.warn("failed to kill connection", e);
+            try {
+                forwardToLeader();
+                if (!killConnection) {
+                    return;
+                }
+            } catch (Exception e) {
+                LOG.warn("failed to kill connection", e);
+            }
+            // The leader only cancels the forwarded statement, the connection itself belongs to this FE. The leader may
+            // also have answered that it does not know the connection, because the statement has just finished there.
+            context.getState().reset();
         }
 
-        Preconditions.checkNotNull(killCtx);
         if (context == killCtx) {
             // Suicide
             context.setKilled();
         } else {
-            if (!Objects.equals(killCtx.getQualifiedUser(), context.getQualifiedUser())) {
-                try {
-                    Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
-                } catch (AccessDeniedException e) {
-                    AccessDeniedException.reportAccessDenied(
-                            InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
-                            context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
-                            PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
-                }
-            }
+            checkKillPrivilege(killCtx);
             if (!killConnection) {
                 // Expose a structured cancellation signal for query-level kill.
                 killCtx.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
@@ -1979,6 +2048,20 @@ public class StmtExecutor {
             killCtx.kill(killConnection, "killed manually: " + originStmt.getOrigStmt());
         }
         context.getState().setOk();
+    }
+
+    private void checkKillPrivilege(ConnectContext killCtx) {
+        if (Objects.equals(killCtx.getQualifiedUser(), context.getQualifiedUser())) {
+            return;
+        }
+        try {
+            Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(
+                    InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
+        }
     }
 
     // Handle kill running query statement.
@@ -2192,7 +2275,8 @@ public class StmtExecutor {
 
         RowBatch batch = null;
         if (context instanceof HttpConnectContext) {
-            batch = httpResultSender.sendQueryResult(coord, execPlan, parsedStmt.getOrigStmt().getOrigStmt());
+            batch = httpResultSender.sendQueryResult(coord, execPlan,
+                    SqlCredentialRedactor.redact(parsedStmt.getOrigStmt().getOrigStmt()));
         } else {
             final boolean isArrowFlight = context.isArrowFlightSql() && deploymentFinished != null;
             if (isArrowFlight && !isExplainAnalyze && !isOutfileQuery) {
@@ -2324,20 +2408,33 @@ public class StmtExecutor {
      * The query result batch will piggyback query statistics in it
      */
     @VisibleForTesting
-    void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
+    public void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
         if (batch != null && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().getOrigStmt() != null) {
             statisticsForAuditLog = batch.getQueryStatistics();
-            if (!isOutfileQuery) {
-                context.getState().setEof();
-            } else {
-                context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
+            // The batch that reports a failure carries statistics as well. Recording them must not turn the error
+            // in the state into a success.
+            if (batch.getInternalErrorCode() == null) {
+                if (!isOutfileQuery) {
+                    context.getState().setEof();
+                } else {
+                    context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
+                }
+            }
+
+            // A failed batch is still passed here so its statistics reach the audit log, but its
+            // elapsed time and exec stats must not feed the plan advisor.
+            boolean queryFailed = batch.getStatus() != null && batch.getInternalErrorCode() != null;
+            if (queryFailed) {
+                handleTuningGuidesOfFailedQuery(batch.getStatus());
             }
 
             if (null == statisticsForAuditLog) {
                 return;
             }
 
-            analyzePlanWithExecStats(execPlan);
+            if (!queryFailed) {
+                analyzePlanWithExecStats(execPlan);
+            }
             // Arrow Flight SQL and OUTFILE queries do not deliver result rows to the client through
             // the normal row batches (the responseRowBatch path in the result loop is skipped for
             // both), so context.returnRows is never accumulated from batch sizes for them. Take the
@@ -2370,6 +2467,28 @@ public class StmtExecutor {
                 entity.counterScanFinishedTotal.increase(1L);
             }
         }
+    }
+
+    // A query that failed while running with tuning guides must not count as an optimized run: its shorter
+    // elapsed time would make the guides look useful. When it ran out of memory the guides may be the cause,
+    // e.g. a forced pre-aggregation, so drop them instead of reusing them, and blacklist the pattern only when
+    // the session allows blacklisting (same setting as ApplyTuningGuideRule). Other failures, such as a cancel,
+    // a timeout or a lost node, say nothing about the guides, so the guides are kept.
+    private void handleTuningGuidesOfFailedQuery(Status status) {
+        OperatorTuningGuides usedTuningGuides =
+                PlanTuningAdvisor.getInstance().getOperatorTuningGuides(context.getQueryId());
+        if (usedTuningGuides == null) {
+            return;
+        }
+        PlanTuningAdvisor.getInstance().removeOptimizedQueryRecord(context.getQueryId());
+        TStatusCode code = status.getErrorCode();
+        if (code != TStatusCode.MEM_LIMIT_EXCEEDED && code != TStatusCode.MEM_ALLOC_FAILED) {
+            return;
+        }
+        boolean blacklist = context.getSessionVariable().isEnablePlanAdvisorBlacklist();
+        PlanTuningAdvisor.getInstance().deleteTuningGuides(usedTuningGuides.getOriginalQueryId(), blacklist);
+        LOG.warn("Query {} ran out of memory with tuning guides of query {}, discard them (blacklist={})",
+                DebugUtil.printId(context.getQueryId()), usedTuningGuides.getOriginalQueryId(), blacklist);
     }
 
     private void analyzePlanWithExecStats(ExecPlan execPlan) {
@@ -2444,6 +2563,12 @@ public class StmtExecutor {
             analyzeStatus.getProperties().put(IS_MULTI_COLUMN_STATS, "true");
         }
 
+        // Resolve the warehouse (and capture submission-time settings) before publishing any analyze status:
+        // a stale warehouse must fail the statement without leaving an orphan PENDING entry.
+        int statisticCollectParallelism = context.getSessionVariable().getStatisticCollectParallelism();
+        long currentWarehouseId = context.getCurrentWarehouseId();
+        String currentWarehouseName = context.getCurrentWarehouseName();
+
         analyzeStatus.setStatus(StatsConstants.ScheduleStatus.FAILED);
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
         analyzeStatus.setStatus(StatsConstants.ScheduleStatus.PENDING);
@@ -2452,7 +2577,8 @@ public class StmtExecutor {
         int queryTimeout = context.getSessionVariable().getQueryTimeoutS();
         int insertTimeout = context.getSessionVariable().getInsertTimeoutS();
         try {
-            Runnable originalTask = () -> executeAnalyze(analyzeStmt, analyzeStatus, db, table);
+            Runnable originalTask = () -> executeAnalyze(analyzeStmt, analyzeStatus, db, table,
+                    currentWarehouseId, currentWarehouseName, statisticCollectParallelism);
             CancelableAnalyzeTask cancelableTask = new CancelableAnalyzeTask(originalTask, analyzeStatus);
             GlobalStateMgr.getCurrentState().getAnalyzeMgr().getAnalyzeTaskThreadPool().execute(cancelableTask);
 
@@ -2515,17 +2641,21 @@ public class StmtExecutor {
                 planNodeIds, context.getSessionVariable().getColorExplainOutput()));
     }
 
-    protected void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus, Database db, Table table) {
-        ConnectContext statsConnectCtx = StatisticUtils.buildConnectContext();
+    protected void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus, Database db,
+                                Table table, long warehouseId, String warehouseName,
+                                int statisticCollectParallelism) {
+        ConnectContext statsConnectCtx = StatisticUtils.buildConnectContextWithWarehouse(warehouseId);
         if (table.isTemporaryTable()) {
             statsConnectCtx.setSessionId(context.getSessionId());
         }
-        // from current session, may execute analyze stmt
-        statsConnectCtx.getSessionVariable().setStatisticCollectParallelism(
-                context.getSessionVariable().getStatisticCollectParallelism());
         statsConnectCtx.setStatisticsConnection(true);
-        // honor session variable for ANALYZE
-        statsConnectCtx.setCurrentWarehouse(context.getCurrentWarehouseName());
+        // honor session variable for ANALYZE; use the values captured when the statement was submitted, so a
+        // queued async task is not affected by later changes on the caller connection.
+        statsConnectCtx.setCurrentWarehouse(warehouseName);
+        // setCurrentWarehouse re-clones the session variable; re-apply stats overrides and then the caller's
+        // session parallelism, so a session SET statistic_collect_parallel works and other stats options survive.
+        StatisticUtils.applyStatsSessionOverrides(statsConnectCtx);
+        statsConnectCtx.getSessionVariable().setStatisticCollectParallelism(statisticCollectParallelism);
         try (var guard = statsConnectCtx.bindScope()) {
             executeAnalyze(statsConnectCtx, analyzeStmt, analyzeStatus, db, table);
         } finally {
@@ -3306,7 +3436,8 @@ public class StmtExecutor {
         boolean isBinaryRowFormat = context.getCommand() == MysqlCommand.COM_STMT_PREPARE;
         // register prepareStmt
         LOG.debug("add prepared statement {}, isBinaryProtocol {}", prepareStmt.getName(), isBinaryRowFormat);
-        context.putPreparedStmt(prepareStmt.getName(), new PrepareStmtContext(prepareStmt, context, execPlan));
+        prepareStmtContext.setExecPlan(execPlan);
+        context.putPreparedStmt(prepareStmt.getName(), prepareStmtContext);
         if (isBinaryRowFormat) {
             sendStmtPrepareOK(prepareStmt);
         }
@@ -3681,6 +3812,40 @@ public class StmtExecutor {
         boolean isSchedulerExplain = parsedStmt.isExplain()
                 && StatementBase.ExplainLevel.SCHEDULER.equals(parsedStmt.getExplainLevel());
 
+        // Handle metadata-level delete for Paimon before generic EXPLAIN handling,
+        // because metadata-only delete plans have no physical optimizer tree (physicalPlan == null).
+        if (stmt instanceof DeleteStmt && execPlan != null && execPlan.isPaimonMetadataDelete()) {
+            if (isExplainAnalyze) {
+                Preconditions.checkState(false, "explain analyze only supports insert into olap native table");
+            }
+            if (isSchedulerExplain || stmt.isExplain() || parsedStmt.isExplain()) {
+                StatementBase.ExplainLevel effectiveLevel = parsedStmt.getExplainLevel();
+                if (effectiveLevel != StatementBase.ExplainLevel.NORMAL
+                        && effectiveLevel != StatementBase.ExplainLevel.VERBOSE
+                        && effectiveLevel != StatementBase.ExplainLevel.COSTS) {
+                    effectiveLevel = StatementBase.ExplainLevel.NORMAL;
+                }
+                String explainPrefix = isSchedulerExplain ? "EXECUTE IN FE\n" : "";
+                handleExplainStmt(explainPrefix + buildExplainString(execPlan, parsedStmt, context,
+                        ResourceGroupClassifier.QueryType.INSERT, effectiveLevel));
+                return;
+            }
+            PaimonMetadataDeleteNode node = (PaimonMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
+            PaimonTable table = node.getTable();
+            ScalarOperator predicate = node.getPredicate();
+
+            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
+                    .getMetadataMgr().getOptionalMetadata(table.getCatalogName());
+            if (connectorMetadata.isPresent()) {
+                connectorMetadata.get().executeMetadataDelete(table, predicate, context);
+            } else {
+                throw new StarRocksConnectorException("Can not find {} connector metadata for table: {}",
+                        table.getCatalogName(), table.getName());
+            }
+            context.getState().setOk();
+            return;
+        }
+
         if (isExplainAnalyze) {
             context.getSessionVariable().setEnableProfile(true);
             context.getSessionVariable().setEnableAsyncProfile(false);
@@ -3733,6 +3898,10 @@ public class StmtExecutor {
         final Table targetTable;
         if (stmt instanceof InsertStmt && ((InsertStmt) stmt).getTargetTable() != null) {
             targetTable = ((InsertStmt) stmt).getTargetTable();
+        } else if (stmt instanceof UpdateStmt updateStmt && updateStmt.getTable() instanceof PaimonTable) {
+            targetTable = updateStmt.getTable();
+        } else if (stmt instanceof DeleteStmt deleteStmt && deleteStmt.getTable() instanceof PaimonTable) {
+            targetTable = deleteStmt.getTable();
         } else {
             TableName tableNameObj = new TableName(catalogName, dbName, tableName, tableRef.getPos());
             targetTable = MetaUtils.getSessionAwareTable(context, database, tableNameObj);
@@ -3750,7 +3919,7 @@ public class StmtExecutor {
         }
 
         if (dmlType == DmlType.INSERT_OVERWRITE && !((InsertStmt) parsedStmt).hasOverwriteJob() &&
-                !(targetTable.isIcebergTable() || targetTable.isHiveTable() || targetTable.isPaimonTable())) {
+                !targetTable.getWriteTraits().contains(TableWriteTrait.CONNECTOR_SINK_OVERWRITE)) {
             handleInsertOverwrite(execPlan, (InsertStmt) parsedStmt);
             return;
         }
@@ -3798,6 +3967,10 @@ public class StmtExecutor {
         long estimateScanFileSize = 0;
         TransactionStatus txnStatus = TransactionStatus.ABORTED;
         boolean insertError = false;
+        boolean fileNamePrefixClaimed = false;
+        // Whether a failure may still delete the files an external file-system sink wrote. Cleared once the
+        // table may reference them: the publication is done, or its outcome can be unknown.
+        boolean externalSinkAbortable = true;
         String trackingSql = "";
         try {
             coord = getCoordinatorFactory().createInsertScheduler(
@@ -3834,8 +4007,10 @@ public class StmtExecutor {
 
             context.setStatisticsJob(AnalyzerUtils.isStatisticsJob(context, parsedStmt));
             InsertLoadJob loadJob = null;
-            if (!(targetTable.isIcebergTable() || targetTable.isHiveTable() || targetTable.isPaimonTable() ||
-                    targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable())) {
+            // A system table has no StarRocks transaction either, but its writes (UPDATE of be_configs) still
+            // register a load job to keep their status and failures in SHOW LOAD.
+            if (!targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)
+                    || targetTable instanceof SystemTable) {
                 InsertLoadTxnCallback insertLoadTxnCallback =
                         InsertLoadTxnCallbackFactory.of(context, database.getId(), targetTable);
                 // insert, update and delete job
@@ -3871,6 +4046,9 @@ public class StmtExecutor {
                 return;
             }
 
+            if (targetTable instanceof TableFunctionTable) {
+                fileNamePrefixClaimed = ((TableFunctionTable) targetTable).claimFileNamePrefix();
+            }
             coord.exec();
             coord.setTopProfileSupplier(this::buildTopLevelProfile);
             coord.setExecPlan(execPlan);
@@ -3956,9 +4134,14 @@ public class StmtExecutor {
                         // Retain the quality failure as the user-visible error if cleanup cannot be proven safe.
                         LOG.warn("Cannot abort filtered Paimon operation", abortException);
                     }
-                } else if (targetTable instanceof SystemTable || targetTable.isHiveTable() ||
-                        targetTable.isIcebergTable() ||
-                        targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
+                } else if (targetTable.isExternalTableWithFileSystem()) {
+                    try {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    } catch (Exception abortException) {
+                        // Keep the quality failure as the user-visible error
+                        LOG.warn("Cannot clean up the files of a filtered write", abortException);
+                    }
+                } else if (targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
                     // schema table does not need txn
                 } else {
                     transactionMgr.abortTransaction(database.getId(), transactionId,
@@ -3983,9 +4166,7 @@ public class StmtExecutor {
                 // otherwise, the result of the insert statement is failed
                 GlobalTransactionMgr mgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
                 if (!(targetTable instanceof ExternalOlapTable || targetTable instanceof OlapTable)) {
-                    if (!(targetTable instanceof SystemTable || targetTable.isIcebergTable() ||
-                            targetTable.isHiveTable() || targetTable.isTableFunctionTable() ||
-                            targetTable.isBlackHoleTable())) {
+                    if (!targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
                         // schema table and iceberg table does not need txn
                         mgr.abortTransaction(database.getId(), transactionId, ERR_NO_ROWS_IMPORTED.formatErrorMsg(),
                                 Coordinator.getCommitInfos(coord), Coordinator.getFailInfos(coord), null);
@@ -4012,8 +4193,10 @@ public class StmtExecutor {
                 // schema table does not need txn
                 txnStatus = TransactionStatus.VISIBLE;
             } else if (targetTable.isIcebergTable()) {
-                // TODO(stephen): support abort interface and delete data files when aborting.
                 List<TSinkCommitInfo> commitInfos = coord.getSinkCommitInfos();
+                // A failed Iceberg commit can leave the outcome unknown, and the connector cleans up the files
+                // of a commit it knows failed
+                externalSinkAbortable = false;
 
                 DataSink dataSink = execPlan.getFragments().get(0).getSink();
                 if (dataSink instanceof IcebergRowDeltaSink rowDeltaSink) {
@@ -4081,6 +4264,8 @@ public class StmtExecutor {
                 }
                 context.getGlobalStateMgr().getMetadataMgr()
                         .finishSink(catalogName, dbName, tableName, commitInfos, null);
+                // The Hive committer rolls back a commit that fails; once it returns, the files are published
+                externalSinkAbortable = false;
                 txnStatus = TransactionStatus.VISIBLE;
                 label = "FAKE_HIVE_SINK_LABEL";
             } else if (targetTable.isTableFunctionTable()) {
@@ -4128,13 +4313,14 @@ public class StmtExecutor {
                 } else {
                     attachment = new InsertTxnCommitAttachment(loadedRows);
                 }
-                VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
-                        database,
-                        transactionId,
-                        TabletCommitInfo.fromThrift(coord.getCommitInfos()),
-                        TabletFailInfo.fromThrift(coord.getFailInfos()),
-                        attachment,
-                        jobDeadLineMs - System.currentTimeMillis());
+                List<TabletCommitInfo> commitInfos = TabletCommitInfo.fromThrift(coord.getCommitInfos());
+                List<TabletFailInfo> failInfos = TabletFailInfo.fromThrift(coord.getFailInfos());
+                long remainingMs = jobDeadLineMs - System.currentTimeMillis();
+                VisibleStateWaiter visibleWaiter = context.isOptimizeRewrite()
+                        ? transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs, this::isCancelled)
+                        : transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs);
 
                 // A shadow rewrite runs on the alter scheduler thread that runs every other alter job of its kind,
                 // and its job checks a committed rewrite again on later ticks. Waiting until the INSERT deadline
@@ -4199,9 +4385,9 @@ public class StmtExecutor {
                 } else if (targetTable.isPaimonTable()) {
                     abortPaimonSink(catalogName, dbName, tableName);
                 } else if (targetTable.isExternalTableWithFileSystem()) {
-                    GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
-                            catalogName, dbName, tableName,
-                            coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
+                    if (externalSinkAbortable) {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    }
                     recordExternalSinkFailure(targetTable, dmlType, t);
                 } else if (targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // INSERT INTO FILES(...) (table function) and black hole tables begin no FE txn
@@ -4239,6 +4425,10 @@ public class StmtExecutor {
             }
             throw new StarRocksException(t.getMessage(), t);
         } finally {
+            if (fileNamePrefixClaimed) {
+                // before unregisterQuery: the final reports of the writers it waits for go through the registry
+                releaseFileNamePrefixOnceWritersStop((TableFunctionTable) targetTable);
+            }
             QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
             if (insertError) {
                 try {
@@ -4309,6 +4499,37 @@ public class StmtExecutor {
         context.getState().setOk(loadedRows, Ints.saturatedCast(filteredRows), sb.toString());
     }
 
+    /**
+     * The files of an unload with file_name_prefix carry no query id, and a cancelled sink deletes the files it
+     * committed by name. A failed, timed-out or killed unload has only asked its backends to stop, so its claim on
+     * the path and prefix is held until every writer has stopped: an unload started right after it would otherwise
+     * write files that these writers still replace or delete. After a successful unload the writers have stopped
+     * already and nothing is waited for. The wait is bounded so that the statement returns even when a backend
+     * cannot be reached; the claim is released then although such a writer may still run.
+     */
+    private void releaseFileNamePrefixOnceWritersStop(TableFunctionTable table) {
+        try {
+            if (coord != null && !coord.waitForTableFunctionTableSinksToStop(FILE_NAME_PREFIX_RELEASE_WAIT_MS)) {
+                LOG.warn("release file_name_prefix \"{}\" under \"{}\" of query {} while some writers have not " +
+                                "reported that they stopped after {}ms", table.getFileNamePrefix(), table.getPath(),
+                        DebugUtil.printId(context.getExecutionId()), FILE_NAME_PREFIX_RELEASE_WAIT_MS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("release file_name_prefix \"{}\" under \"{}\" of query {} without waiting for its writers: " +
+                            "interrupted", table.getFileNamePrefix(), table.getPath(),
+                    DebugUtil.printId(context.getExecutionId()));
+        } finally {
+            table.releaseFileNamePrefix();
+        }
+    }
+
+    // Deletes the files this statement wrote. Only before the sink is committed: the table references them after.
+    private void abortExternalSink(Table targetTable, String catalogName, String dbName, String tableName) {
+        GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, targetTable, dbName, tableName,
+                coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
+    }
+
     private void abortPaimonSink(String catalogName, String dbName, String tableName) {
         // Publication may already be durable. Never abort files on an unknown outcome, even when the
         // client saw cancellation/failure. The contextual connector repeats this guard under its lock.
@@ -4365,11 +4586,10 @@ public class StmtExecutor {
 
     @VisibleForTesting
     String getRedactedOriginStmtInString() {
-        String sql = getOriginStmtInString();
-        if (!SqlCredentialRedactor.mayNeedCredentialRedaction(sql)) {
-            return sql;
+        if (redactedOriginStmt == null) {
+            redactedOriginStmt = SqlCredentialRedactor.redact(getOriginStmtInString());
         }
-        return SqlCredentialRedactor.redact(sql);
+        return redactedOriginStmt;
     }
 
     public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
